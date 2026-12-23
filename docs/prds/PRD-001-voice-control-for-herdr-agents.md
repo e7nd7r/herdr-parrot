@@ -16,6 +16,7 @@ changelog:
   - 2026-12-23: In design: DES-001, DES-002 and DES-003 approved; US-01..US-04, US-06, US-07 and NFR-03 still open
   - 2026-12-23: US-09 traced to EPIC001-F9 tasks T1 to T3; a relative `--listen` path followed by `:cd` is a known limitation (DES-003)
   - 2026-12-23: EPIC001-F1 in progress: US-05 AC-3, NFR-01 and NFR-02 (diagnostic call) built under DES-001; verdicts wait for the demo through the tunnel
+  - 2026-12-23: EPIC001-F8 in progress: US-08, US-05 AC-1/AC-2 (sign-in) and NFR-01 built under DES-002; verdicts wait for the sign-in demo with both clients
 ---
 
 # PRD-001: Voice control for Herdr agents
@@ -249,7 +250,7 @@ _None stated yet._
 | US-05 | DES-001 (AC-3), DES-002 (AC-1, AC-2 under OAuth) | EPIC001-F1, EPIC001-F8 | — | — |
 | US-06 | — (open) | — | — | — |
 | US-07 | — (open) | — | — | — |
-| US-08 | DES-002 | EPIC001-F8 | — | — |
+| US-08 | DES-002 | EPIC001-F8 (T1, T2, T3, T4) | — | — |
 | US-09 | DES-003 | EPIC001-F9 (T1, T2, T3) | — | — |
 | NFR-01 | DES-001, DES-002 | EPIC001-F1, EPIC001-F8 | — | — |
 | NFR-02 | DES-001 | EPIC001-F1 | — | — |
