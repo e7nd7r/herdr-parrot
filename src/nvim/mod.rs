@@ -13,6 +13,7 @@ use tokio::{
     task::spawn_blocking,
     time::{Instant, timeout_at},
 };
+use tracing::debug;
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod linux;
@@ -134,11 +135,35 @@ fn candidate_sockets(
         })
         .collect();
 
+    sockets_of(&tree::candidates(&processes), finder)
+}
+
+/// Sockets of all `candidates`, in order. One that cannot be queried is
+/// skipped, since another may still have the socket; it is an error only if
+/// every query fails.
+fn sockets_of(
+    candidates: &[u32],
+    finder: &impl SocketFinder,
+) -> Result<Vec<PathBuf>, DiscoveryError> {
     let mut sockets = Vec::new();
-    for pid in tree::candidates(&processes) {
-        sockets.extend(finder.listening_sockets(pid)?);
+    let mut any_answered = false;
+    let mut first_error = None;
+    for &pid in candidates {
+        match finder.listening_sockets(pid) {
+            Ok(found) => {
+                any_answered = true;
+                sockets.extend(found);
+            }
+            Err(error) => {
+                debug!(pid, %error, "skipping a Neovim whose sockets cannot be read");
+                first_error.get_or_insert(error);
+            }
+        }
     }
-    Ok(sockets)
+    match first_error {
+        Some(error) if !any_answered => Err(error),
+        _ => Ok(sockets),
+    }
 }
 
 /// Replaces the error for a process that exited or may not be inspected with
@@ -161,14 +186,19 @@ fn empty_if_unreadable<T: Default>(result: io::Result<T>) -> io::Result<T> {
 }
 
 /// Makes `paths` absolute against `cwd` and drops duplicates, keeping order.
+///
+/// Relative paths are dropped if `cwd` is unknown or not absolute itself: left
+/// relative, they would later be looked up in this process's own directory and
+/// could match a socket that belongs to another Neovim.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn absolute_unique(paths: Vec<PathBuf>, cwd: &Path) -> Vec<PathBuf> {
+fn absolute_unique(paths: Vec<PathBuf>, cwd: Option<&Path>) -> Vec<PathBuf> {
+    let cwd = cwd.unwrap_or(Path::new(""));
     let mut seen = HashSet::new();
     paths
         .into_iter()
         // Collecting the components drops the `.` of a path like `./a.sock`.
         .map(|path| cwd.join(path).components().collect::<PathBuf>())
-        .filter(|path| seen.insert(path.clone()))
+        .filter(|path| path.is_absolute() && seen.insert(path.clone()))
         .collect()
 }
 
@@ -189,8 +219,57 @@ mod tests {
             "/work/b.sock",
         ];
         assert_eq!(
-            absolute_unique(paths.map(PathBuf::from).to_vec(), Path::new("/work")),
+            absolute_unique(paths.map(PathBuf::from).to_vec(), Some(Path::new("/work"))),
             ["/run/a.sock", "/work/b.sock", "/work/sub/c.sock"].map(PathBuf::from)
+        );
+    }
+
+    // Left relative, a path would be looked up in this process's own working
+    // directory, where another Neovim may be listening.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn relative_paths_are_dropped_when_the_working_directory_is_unreadable() {
+        let paths = || ["./foo.sock", "/run/a.sock"].map(PathBuf::from).to_vec();
+        let absolute = [PathBuf::from("/run/a.sock")];
+        assert_eq!(absolute_unique(paths(), None), absolute);
+        // Linux reports a directory outside this process's root like this.
+        let unreachable = Path::new("(unreachable)/work");
+        assert_eq!(absolute_unique(paths(), Some(unreachable)), absolute);
+    }
+
+    /// Fails for odd PIDs, has a socket for 2, and none for other even ones.
+    struct PartlyFailingFinder;
+    impl SocketFinder for PartlyFailingFinder {
+        fn child_pids(&self, _: u32) -> Result<Vec<u32>, DiscoveryError> {
+            Ok(Vec::new())
+        }
+        fn listening_sockets(&self, pid: u32) -> Result<Vec<PathBuf>, DiscoveryError> {
+            match pid {
+                2 => Ok(vec![PathBuf::from("/run/2.sock")]),
+                pid if pid % 2 == 0 => Ok(Vec::new()),
+                pid => Err(DiscoveryError::Os(format!("failed for {pid}"))),
+            }
+        }
+    }
+
+    #[test]
+    fn a_failing_candidate_does_not_hide_the_others() {
+        let found = sockets_of(&[1, 2, 3], &PartlyFailingFinder);
+        assert_eq!(found.unwrap(), [PathBuf::from("/run/2.sock")]);
+        assert!(
+            sockets_of(&[1, 4], &PartlyFailingFinder)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(sockets_of(&[], &PartlyFailingFinder).unwrap().is_empty());
+    }
+
+    #[test]
+    fn it_is_an_error_when_every_candidate_fails() {
+        let found = sockets_of(&[1, 3], &PartlyFailingFinder);
+        assert!(
+            matches!(&found, Err(DiscoveryError::Os(e)) if e == "failed for 1"),
+            "{found:?}"
         );
     }
 

@@ -39,8 +39,8 @@ mod finder {
             if paths.is_empty() {
                 return Ok(paths);
             }
-            let cwd = empty_if_unreadable(fs::read_link(format!("/proc/{pid}/cwd")))?;
-            Ok(absolute_unique(paths, &cwd))
+            let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok();
+            Ok(absolute_unique(paths, cwd.as_deref()))
         }
     }
 

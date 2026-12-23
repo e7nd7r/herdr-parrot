@@ -18,8 +18,8 @@ impl SocketFinder for MacSocketFinder {
         if paths.is_empty() {
             return Ok(paths);
         }
-        let cwd = query(herdr_parrot_macos::cwd(pid))?;
-        Ok(absolute_unique(paths, &cwd))
+        let cwd = herdr_parrot_macos::cwd(pid).ok();
+        Ok(absolute_unique(paths, cwd.as_deref()))
     }
 }
 

@@ -19,6 +19,7 @@ changelog:
   - 2026-12-22 (v1): Initial draft, split out of DES-001 after review round 1; revised in review round 2; macOS CI deferred (wrapper crate checked locally on macOS)
   - 2026-12-23 (v1): Repository toolchain raised from Rust 1.91.1 to 1.95.0, because sysinfo 0.40.5 requires 1.95; the sysinfo pin is unchanged
   - 2026-12-23 (v2): Relative `--listen` paths corrected against Neovim 0.13.0: Neovim expands `serverlist()` itself, because it returns relative entries verbatim and Parrot runs in another directory; relative `--listen` followed by `:cd` is a known limitation; the relative example is `./foo.sock`, because a bare `foo.sock` is a server name, not a path
+  - 2026-12-23 (v2): Two failure cases settled in PR review: relative paths are dropped when the process's working directory is unknown, because they could match another Neovim's socket in Parrot's own directory; a candidate whose socket query fails is skipped, because another may still have the socket
 ---
 
 # DES-003: Neovim socket discovery — find the RPC socket of the Neovim in a pane
@@ -256,6 +257,8 @@ result is dropped).
 | A plugin in Neovim listens on another Unix socket | Not in `serverlist()`, rejected |
 | Budget runs out with a lower-priority path already accepted | That path is returned |
 | Process of another user, or permission denied | Skipped |
+| Working directory of the process cannot be read | Its relative paths are dropped, its absolute ones kept |
+| Socket query fails for one candidate | Skipped and logged at `debug`; an error only if it fails for every candidate |
 | Linux kernel without `/proc/<pid>/task/<tid>/children` | ppid scan of `/proc/*/stat` |
 | Not macOS or Linux | `DiscoveryError::Unsupported` |
 
