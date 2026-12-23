@@ -19,6 +19,7 @@ changelog:
   - 2026-12-22 (v1): Initial draft from review round 1 of DES-001; revised in review round 2 (CIMD instead of a pre-registered client, loopback redirects, public_url, single writer, refresh families); final pass (Claude Code's CIMD confirmed, redirect host and loopback warning on the consent page)
   - 2026-12-23 (v1): OAuth state split by content: `signing.key` and `tokens.json` replace `credentials`, lock renamed `state.lock`
   - 2026-12-23 (v1): Startup checks clarified during implementation: the folder is refused for any group or other permission bit instead of "not 0700", since stricter modes expose nothing (a write that fails for lack of owner permission says so); the hint is `init --force` when either state file exists, since plain `init` refuses then
+  - 2026-12-23 (v1): Abuse limits tightened after code review: an IPv6 /64 counts as one address, `GET /authorize` is limited, limiters and concurrent fetches are capped, and failed fetches are remembered for 1 minute
 ---
 
 # DES-002: OAuth — sign in Claude clients with a one-time code
@@ -266,8 +267,12 @@ Fetching it is an outbound request, hardened against SSRF:
 - Body capped at 64 KB; the response must be `200` JSON.
 - The document must contain `client_id` equal to the URL and a non-empty
   `redirect_uris`; `client_name` is optional and only ever shown HTML-escaped.
+- At most 4 fetches run at once. A request waits up to 3 seconds for a slot,
+  then gets an error page.
 - Cached per URL in memory for its `Cache-Control: max-age`, at most 24 hours,
-  default 1 hour. A failed fetch is not cached.
+  default 1 hour. A failed fetch is remembered for 1 minute, so a failing URL
+  is not requested again and again. Past 1,000 cache entries, new failures are
+  not remembered.
 
 ### Redirect URIs
 
@@ -311,12 +316,15 @@ The authorization code stays bound to the exact `redirect_uri` sent to
   takes a `tokio::sync::Mutex` around check-and-increment, so parallel guesses
   are serialized and at most 5 are ever checked; at 5 failures the code is
   discarded. A correct code is compared in constant time and discarded on use.
-- **Rate limit.** At most 5 `POST /authorize` per client IP per 10 minutes;
-  beyond that, `429` without checking or counting the guess. The client IP is
-  the right-most `X-Forwarded-For` entry when the TCP peer is loopback (the
-  tunnel), otherwise the peer address. Someone who knows the URL can still
-  burn a pending code from many addresses; that only costs the user a new
-  `auth code`.
+- **Rate limit.** At most 5 `POST /authorize` per client address per 10
+  minutes; beyond that, `429` without checking or counting the guess.
+  `GET /authorize` has its own limit of 30, checked before any fetch. An IPv6
+  /64 counts as one address, because one subscriber can use any address in it.
+  Each limiter remembers at most 10,000 addresses and refuses new ones while
+  full. The client IP is the right-most `X-Forwarded-For` entry when the TCP
+  peer is loopback (the tunnel), otherwise the peer address. Someone who knows
+  the URL can still burn a pending code from many addresses; that only costs
+  the user a new `auth code`.
 - On success the browser is redirected to
   `redirect_uri?code=<authorization code>&state=<state>&iss=<public_url>`.
 - **Authorization codes**: 32 random bytes, in memory only, single use, valid
@@ -512,7 +520,7 @@ tests/
 | How do clients authenticate? | Built-in OAuth 2.1, replacing the static token in the second iteration | Static headers are not guaranteed on claude.ai; one auth path. → ADR-004 |
 | How do clients register? | Client ID Metadata Documents; public clients (`none`) | Supported by default by Claude; pre-registration needs Anthropic's approval; DCR is deprecated. |
 | Which CIMD hosts? | `oauth_client_hosts`, default `claude.ai`, `claude.com` | Limits outbound fetches to known clients. |
-| How is the CIMD fetch hardened? | https only, no redirects, no proxy, 3 s, 64 KB, resolver drops non-public addresses, cache with TTL | The fetch target is chosen by whoever calls `/authorize`. |
+| How is the CIMD fetch hardened? | https only, no redirects, no proxy, 3 s, 64 KB, resolver drops non-public addresses, cache with TTL (failures: 1 minute), 4 fetches at once | The fetch target is chosen by whoever calls `/authorize`. |
 | Allowed redirect URIs? | Listed in the client's document, and either the two claude.ai/claude.com callbacks (exact) or loopback `http` on any port | Claude app and Claude Code callbacks; RFC 8252 for loopback. |
 | Where do issuer, resource and audience come from? | `public_url` in `config.toml`, never `Host` | Tunnels choose what `Host` to forward, and loopback speaks plain HTTP. |
 | How is sign-in approved? | A one-time code from `herdr-parrot auth code`, single use, 5 minutes, 5 checked attempts | Only someone at the laptop can approve; no auto-approval. |
@@ -520,7 +528,7 @@ tests/
 | Which folder modes are refused? | Any group or other permission bit; stricter than 0700 is accepted, and a write that needs owner permission says so | Only access by others exposes the secrets. |
 | Which hint for missing or malformed state? | `init` when both files are missing, `init --force` when either exists | Plain `init` refuses when either file exists, so its hint would lead nowhere. |
 | Who writes the state files? | `serve` alone while it runs (`state.lock` + mutex); the CLI goes through `control.sock` | Atomic rename prevents torn files, not lost updates. |
-| Brute force on the sign-in code? | Mutex around check-and-increment; 5 attempts; 5 POSTs per IP per 10 minutes | Parallel guesses cannot exceed the limit; burning the code needs many addresses. |
+| Brute force on the sign-in code? | Mutex around check-and-increment; 5 attempts; 5 POSTs per address (IPv6: per /64) per 10 minutes | Parallel guesses cannot exceed the limit; burning the code needs many addresses. |
 | Access tokens? | HMAC-SHA256, 1 hour, `iss`/`aud`/`client_id`, MAC checked first with `verify_slice`, no skew | Nothing on disk; constant time; issuer and verifier share a clock. |
 | Refresh tokens? | 30 days, SHA-256 stored, rotated in families; reuse revokes the family; pruned at startup; no grace window | Detects stolen tokens; the file does not grow. |
 | Reused authorization code? | Refused, and its family revoked | OAuth 2.1 §4.1.3. |
