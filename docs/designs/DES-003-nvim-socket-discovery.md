@@ -2,7 +2,7 @@
 title: "DES-003: Neovim socket discovery — find the RPC socket of the Neovim in a pane"
 date: 2026-12-22
 status: approved          # draft -> approved -> implemented (then never edited)
-iteration: 1              # bumped on each re-approval before implementation
+iteration: 2              # bumped on each re-approval before implementation
 author: Esteban Dorador
 tags: [design, herdr-parrot, neovim, process-inspection]
 priority: medium
@@ -18,6 +18,7 @@ supersedes: []
 changelog:
   - 2026-12-22 (v1): Initial draft, split out of DES-001 after review round 1; revised in review round 2; macOS CI deferred (wrapper crate checked locally on macOS)
   - 2026-12-23 (v1): Repository toolchain raised from Rust 1.91.1 to 1.95.0, because sysinfo 0.40.5 requires 1.95; the sysinfo pin is unchanged
+  - 2026-12-23 (v2): Relative `--listen` paths corrected against Neovim 0.13.0: Neovim expands `serverlist()` itself, because it returns relative entries verbatim and Parrot runs in another directory; relative `--listen` followed by `:cd` is a known limitation; the relative example is `./foo.sock`, because a bare `foo.sock` is a server name, not a path
 ---
 
 # DES-003: Neovim socket discovery — find the RPC socket of the Neovim in a pane
@@ -69,7 +70,12 @@ Verified on macOS with Neovim 0.13.0 and Herdr 0.7.5:
   on Linux, `/proc/net/unix` shows the same. The listening socket is the one
   in listen state.
 - The path the OS reports is the string passed to `bind`: `nvim --listen
-  foo.sock` shows up as the relative `foo.sock`.
+  ./foo.sock` shows up as the relative `./foo.sock`, and `serverlist()`
+  returns it verbatim too. A bare `--listen foo.sock` is not a path: Neovim
+  takes it as a server name and binds the absolute
+  `<runtime dir>/foo.sock.<pid>.0`.
+- `:cd` changes the Neovim process's working directory, while a relative
+  socket stays where it was bound. Nothing reports the original directory.
 - `sysinfo` has no children query. Linux's `/proc/<pid>/task/<tid>/children`
   needs `CONFIG_PROC_CHILDREN`, which some minimal and container kernels lack.
 - libproc 0.15.0's `pidcwd` returns "not implemented for macos"; the
@@ -115,7 +121,7 @@ spawn_blocking:                                                            │
   candidates: nvim --embed, else nvim with no embed child; shallowest first│
   listening_sockets(pid) (per OS): listen state, absolute, deduped         │
    ▼                                                                       │
-async: connect with nvim-rs, call serverlist(), accept if the path is in it│
+async: connect with nvim-rs, accept if the path is in serverlist()         │
    └───────────────────────────────────────────────────────────────────────┘
 on timeout: the best candidate accepted so far, else None
 ```
@@ -221,8 +227,11 @@ result is dropped).
       editor the user started in that pane.
    5. For each candidate, `listening_sockets(pid)`.
 2. **Async part**: validate candidate paths concurrently, in candidate order;
-   connect with `nvim-rs`, call `serverlist()`, accept a path only if it
-   appears in the list (both sides canonicalized). `v:servername` alone is not
+   connect with `nvim-rs`, evaluate
+   `map(serverlist(), 'fnamemodify(v:val, ":p")')` in one call, accept a path
+   only if it appears in the list (both sides canonicalized). Neovim expands
+   the entries itself because relative ones are relative to its working
+   directory, not to Parrot's. `v:servername` alone is not
    enough: it returns only the first server, so a Neovim with two sockets
    would fail on the second. Accepted paths are recorded as they arrive.
 3. The first accepted path in candidate order wins once every
@@ -240,7 +249,9 @@ result is dropped).
 | Socket file unlinked while Neovim runs | Still listed with its old path; connect fails, skipped |
 | A client (nvim-mcp) connected to Neovim | Accepted sockets are filtered out; one path remains |
 | Neovim started with `--listen <path>` | Found: the finder reports `<path>` |
-| Neovim started with a relative `--listen foo.sock` | Resolved against the process's working directory |
+| Neovim started with a relative `--listen ./foo.sock` | Resolved against the process's working directory |
+| Relative `--listen`, then `:cd` to another directory | `Ok(None)`: known limitation, the path no longer resolves to the socket. Absolute, named and default sockets are not affected |
+| Neovim started with a bare name, `--listen foo.sock` | Found: Neovim binds an absolute path in its runtime directory |
 | Socket path containing spaces | Kept whole: the path is the rest of the `/proc/net/unix` line |
 | A plugin in Neovim listens on another Unix socket | Not in `serverlist()`, rejected |
 | Budget runs out with a lower-priority path already accepted | That path is returned |
@@ -406,7 +417,8 @@ tests/
 | Name-based fallback? | None | Misses `--listen` sockets; validation handles stale files. |
 | Which sockets count? | Listen state only, deduped, no abstract sockets | Accepted connections carry the listener's path. |
 | Relative socket paths? | Resolved against the process's working directory | The OS reports the string passed to `bind`. |
-| How is a candidate validated? | Its path is in `serverlist()`, via `nvim-rs` 0.10.0 | `v:servername` returns only the first server. |
+| How is a candidate validated? | Its path is in `serverlist()`, expanded to absolute paths by Neovim, via `nvim-rs` 0.10.0 | `v:servername` returns only the first server; relative entries only make sense in Neovim's working directory. |
+| Relative `--listen` after `:cd`? | Not found (`None`) | The original directory would have to be guessed, for a rare combination. |
 | Time limit? | One end-to-end budget (800 ms default) around the blocking walk and validation | Bounds the caller; per-attempt limits add up past NFR-02. |
 | What on timeout? | The best candidate accepted so far, else `None` | Throwing away an accepted answer helps nobody. |
 | Blocking work? | `spawn_blocking`, JoinError mapped to an error | The process walk and `/proc` reads block. |
