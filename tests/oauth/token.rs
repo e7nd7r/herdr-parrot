@@ -39,13 +39,17 @@ impl Fixture {
     }
 
     async fn code_for(&self, verifier: &str) -> String {
+        self.code_at(verifier, NOW).await
+    }
+
+    async fn code_at(&self, verifier: &str, now: u64) -> String {
         let binding = CodeBinding {
             client_id: CLIENT.into(),
             redirect_uri: REDIRECT.into(),
             code_challenge: challenge(verifier),
             resource: identity().resource,
         };
-        self.service.issue_code(binding, NOW).await.unwrap()
+        self.service.issue_code(binding, now).await.unwrap()
     }
 
     async fn grant(&self) -> CodeGrant {
@@ -240,6 +244,43 @@ async fn refresh_refuses_expired_unknown_and_mismatched_requests() {
 
     // None of the refusals consumed the token.
     f.refresh(token, NOW + 30 * DAY - 1).await.unwrap();
+}
+
+#[tokio::test]
+async fn every_write_drops_expired_entries() {
+    let f = Fixture::new();
+    let stale = f.sign_in().await;
+    let later = NOW + 20 * DAY;
+    let grant = CodeGrant {
+        code: f.code_at(&verifier(), later).await,
+        ..f.grant().await
+    };
+    let live = f.service.exchange_code(grant.clone(), later).await.unwrap();
+    assert_eq!(f.entries(), 2, "nothing has expired yet");
+
+    // The first token expires; a refresh of the second one drops it.
+    let after = NOW + 30 * DAY;
+    f.refresh(&live.refresh_token, after).await.unwrap();
+    assert_eq!(f.entries(), 2, "the rotated token and its successor");
+    let unknown = f.refresh(&stale.refresh_token, after).await;
+    assert_eq!(unknown.unwrap_err(), GrantError::InvalidGrant);
+
+    // Issuing a new family drops the rotated token once it has expired too.
+    let much_later = later + 30 * DAY;
+    let grant = CodeGrant {
+        code: f.code_at(&verifier(), much_later).await,
+        ..grant
+    };
+    let newest = f.service.exchange_code(grant, much_later).await.unwrap();
+    assert_eq!(f.entries(), 2);
+
+    // Revoking a family drops expired entries of the others.
+    let end = after + 30 * DAY;
+    f.refresh(&newest.refresh_token, end - 1).await.unwrap();
+    assert_eq!(f.entries(), 3);
+    let reuse = f.refresh(&newest.refresh_token, end).await;
+    assert_eq!(reuse.unwrap_err(), GrantError::InvalidGrant);
+    assert_eq!(f.entries(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

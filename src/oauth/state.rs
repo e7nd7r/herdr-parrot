@@ -88,6 +88,15 @@ pub struct TokensFile {
     pub refresh_tokens: Vec<RefreshEntry>,
 }
 
+impl TokensFile {
+    /// Removes entries that have expired and returns how many there were.
+    pub(super) fn drop_expired(&mut self, now: u64) -> usize {
+        let before = self.refresh_tokens.len();
+        self.refresh_tokens.retain(|entry| entry.expires_at > now);
+        before - self.refresh_tokens.len()
+    }
+}
+
 /// One refresh token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefreshEntry {
@@ -291,9 +300,7 @@ impl StateStore {
     /// When the state cannot be read or written.
     pub fn prune(&self, now: u64) -> Result<usize, StateError> {
         let mut tokens = load_tokens(&self.dir)?;
-        let before = tokens.refresh_tokens.len();
-        tokens.refresh_tokens.retain(|entry| entry.expires_at > now);
-        let pruned = before - tokens.refresh_tokens.len();
+        let pruned = tokens.drop_expired(now);
         if pruned > 0 {
             self.save_tokens(&tokens)?;
         }

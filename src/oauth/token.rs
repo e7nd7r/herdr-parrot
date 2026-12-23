@@ -219,7 +219,7 @@ impl Inner {
         // Before every other check: whoever presents a redeemed code, however
         // badly, shows that it leaked.
         if let Some(family) = record.redeemed_as.clone() {
-            self.revoke_family(&family)?;
+            self.revoke_family(&family, now)?;
             return Err(GrantError::InvalidGrant);
         }
         if record.expires_at <= now {
@@ -260,7 +260,7 @@ impl Inner {
         // back means two parties hold it.
         if entry.rotated {
             let family = entry.family.clone();
-            self.revoke_family(&family)?;
+            self.revoke_family(&family, now)?;
             return Err(GrantError::InvalidGrant);
         }
         if entry.client_id != grant.client_id {
@@ -288,6 +288,9 @@ impl Inner {
     ) -> Result<TokenResponse, GrantError> {
         let key = load_signing_key(self.store.dir())?;
         let refresh_token = random_token()?;
+        // The file is rewritten anyway; without this it would grow for as long
+        // as the server runs.
+        tokens.drop_expired(now);
         tokens.refresh_tokens.push(RefreshEntry {
             sha256: sha256_hex(&refresh_token),
             family,
@@ -304,9 +307,10 @@ impl Inner {
         })
     }
 
-    fn revoke_family(&self, family: &str) -> Result<(), StateError> {
+    fn revoke_family(&self, family: &str, now: u64) -> Result<(), StateError> {
         let mut tokens = load_tokens(self.store.dir())?;
         tokens.refresh_tokens.retain(|entry| entry.family != family);
+        tokens.drop_expired(now);
         self.store.save_tokens(&tokens)
     }
 }
