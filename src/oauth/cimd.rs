@@ -28,6 +28,11 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_FETCHES: usize = 4;
 const MAX_BODY: usize = 64 * 1024;
 const DEFAULT_TTL: Duration = Duration::from_hours(1);
+/// Long enough to spare a failing host repeated requests, short enough that a
+/// passing problem does not keep a client out for long.
+const FAILURE_TTL: Duration = Duration::from_mins(1);
+/// Cache size past which failures are no longer remembered.
+const MAX_CACHED: usize = 1000;
 const MAX_TTL: Duration = Duration::from_hours(24);
 
 /// The parts of a client's metadata document that are used.
@@ -81,8 +86,10 @@ pub struct ClientDocuments {
     plaintext: bool,
 }
 
+type FetchResult = Result<Arc<ClientDocument>, CimdError>;
+
 struct Cached {
-    document: Arc<ClientDocument>,
+    result: FetchResult,
     expires_at: Instant,
 }
 
@@ -134,7 +141,7 @@ impl ClientDocuments {
     /// The document of `client_id`, from the cache or the network.
     ///
     /// # Errors
-    /// See [`CimdError`]. Failures are not cached.
+    /// See [`CimdError`]. A failed fetch is remembered for a minute.
     pub async fn get(&self, client_id: &str) -> Result<Arc<ClientDocument>, CimdError> {
         self.get_at(client_id, Instant::now()).await
     }
@@ -145,41 +152,46 @@ impl ClientDocuments {
         now: Instant,
     ) -> Result<Arc<ClientDocument>, CimdError> {
         let url = self.validate(client_id)?;
-        if let Some(document) = self.cached(client_id, now) {
-            return Ok(document);
+        if let Some(cached) = self.cached(client_id, now) {
+            return cached;
         }
         // Waiting is bounded too, or a flood would leave requests piling up.
         let Ok(Ok(_permit)) = timeout(FETCH_TIMEOUT, self.fetches.acquire()).await else {
             return Err(CimdError::Busy);
         };
         // Another request may have fetched the same document meanwhile.
-        if let Some(document) = self.cached(client_id, now) {
-            return Ok(document);
+        if let Some(cached) = self.cached(client_id, now) {
+            return cached;
         }
         let host = url.host_str().unwrap_or_default().to_owned();
-        let fetched = self.fetch(url, client_id).await;
-        match &fetched {
-            Ok(_) => tracing::info!(host, outcome = "fetched", "client document"),
-            Err(error) => tracing::warn!(host, outcome = %error, "client document"),
-        }
-        let (document, ttl) = fetched?;
-        let document = Arc::new(document);
+        let (result, ttl) = match self.fetch(url, client_id).await {
+            Ok((document, ttl)) => {
+                tracing::info!(host, outcome = "fetched", "client document");
+                (Ok(Arc::new(document)), ttl)
+            }
+            Err(error) => {
+                tracing::warn!(host, outcome = %error, "client document");
+                (Err(error), FAILURE_TTL)
+            }
+        };
         let mut cache = self.cache();
         cache.retain(|_, cached| cached.expires_at > now);
-        if !ttl.is_zero() {
+        // Anyone can cause failures under any number of names, but only real
+        // clients have documents, so only failures need a cap.
+        if !ttl.is_zero() && (result.is_ok() || cache.len() < MAX_CACHED) {
             let cached = Cached {
-                document: Arc::clone(&document),
+                result: result.clone(),
                 expires_at: now + ttl,
             };
             cache.insert(client_id.to_owned(), cached);
         }
-        Ok(document)
+        result
     }
 
-    fn cached(&self, client_id: &str, now: Instant) -> Option<Arc<ClientDocument>> {
+    fn cached(&self, client_id: &str, now: Instant) -> Option<FetchResult> {
         let cache = self.cache();
         let cached = cache.get(client_id).filter(|c| c.expires_at > now)?;
-        Some(Arc::clone(&cached.document))
+        Some(cached.result.clone())
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, Cached>> {
@@ -606,13 +618,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failures_are_not_cached() {
+    async fn failures_are_cached_for_a_minute() {
         let stub = Stub::start(|_| http("500 Oops", "", "")).await;
         let documents = stub.documents();
-        for _ in 0..2 {
-            assert!(documents.get(&stub.client_id()).await.is_err());
+        let start = Instant::now();
+        for (seconds, connections) in [(0, 1), (59, 1), (60, 2)] {
+            let now = start + Duration::from_secs(seconds);
+            let result = documents.get_at(&stub.client_id(), now).await;
+            assert_eq!(result, Err(CimdError::UnexpectedStatus));
+            assert_eq!(stub.connections(), connections, "after {seconds} s");
         }
-        assert_eq!(stub.connections(), 2);
+    }
+
+    #[tokio::test]
+    async fn remembered_failures_are_bounded_and_do_not_crowd_out_documents() {
+        let stub = Stub::start(|port| json("", &document(&client_id(port)))).await;
+        let documents = stub.documents();
+        let now = Instant::now();
+        for n in 0..MAX_CACHED {
+            let cached = Cached {
+                result: Err(CimdError::UnexpectedStatus),
+                expires_at: now + FAILURE_TTL,
+            };
+            documents.cache().insert(n.to_string(), cached);
+        }
+        // The document names another client_id, so this fetch fails.
+        let other = format!("{}/other", stub.client_id());
+        assert!(documents.get_at(&other, now).await.is_err());
+        assert_eq!(documents.cache().len(), MAX_CACHED);
+        for _ in 0..2 {
+            documents.get_at(&stub.client_id(), now).await.unwrap();
+        }
+        assert_eq!(stub.connections(), 2, "the document was cached");
     }
 
     #[test]
