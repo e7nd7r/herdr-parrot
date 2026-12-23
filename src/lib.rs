@@ -5,6 +5,7 @@ pub mod cli;
 pub mod config;
 pub mod herdr;
 pub mod http;
+pub mod logging;
 pub mod mcp;
 pub mod nvim;
 pub mod speech;

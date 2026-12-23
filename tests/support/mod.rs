@@ -4,6 +4,8 @@
 #![allow(dead_code)]
 
 pub mod fake_herdr;
+pub mod home;
+pub mod http;
 
 use std::{
     fs, io,

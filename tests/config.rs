@@ -8,50 +8,18 @@ use std::{
     io::{BufRead, BufReader},
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Output, Stdio},
 };
 
 use herdr_parrot::config::{ConfigDir, Settings};
-use support::TempDir;
+use support::home::{Home, token_in};
 
-/// A home folder whose `.config/herdr-parrot` the binary uses.
-struct Home(TempDir);
+trait ServeChecks {
+    fn assert_serve_refuses(&self, reason: &str);
+    fn serve_log_until(&self, envs: &[(&str, &str)], marker: &str) -> String;
+}
 
-impl Home {
-    fn new() -> Self {
-        Self(TempDir::new().unwrap())
-    }
-
-    fn initialized() -> Self {
-        let home = Self::new();
-        let output = home.run(&["init"]);
-        assert!(output.status.success(), "{output:?}");
-        home
-    }
-
-    fn folder(&self) -> std::path::PathBuf {
-        self.0.path().join(".config/herdr-parrot")
-    }
-
-    fn credentials(&self) -> std::path::PathBuf {
-        self.folder().join("credentials")
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_herdr-parrot"));
-        // A clean environment keeps the developer's own settings and Herdr out.
-        command
-            .env_clear()
-            .env("HOME", self.0.path())
-            .args(args)
-            .stdin(Stdio::null());
-        command
-    }
-
-    fn run(&self, args: &[&str]) -> Output {
-        self.command(args).output().unwrap()
-    }
-
+impl ServeChecks for Home {
     /// Asserts that `serve` exits with one line on stderr that mentions `reason`.
     fn assert_serve_refuses(&self, reason: &str) {
         assert_refused(&self.run(&["serve"]), reason);
@@ -97,12 +65,6 @@ fn mode(path: &Path) -> u32 {
 
 fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-}
-
-fn token_in(credentials: &Path) -> String {
-    let text = fs::read_to_string(credentials).unwrap();
-    let table: toml::Table = text.parse().unwrap();
-    table["token"].as_str().unwrap().to_owned()
 }
 
 fn names_in(folder: &Path) -> Vec<String> {
@@ -197,7 +159,7 @@ fn rotate_token_replaces_the_file_atomically() {
 #[test]
 fn rotate_token_replaces_a_link_instead_of_writing_through_it() {
     let home = Home::initialized();
-    let outside = home.0.path().join("outside");
+    let outside = home.path().join("outside");
     fs::write(&outside, "untouched").unwrap();
     fs::remove_file(home.credentials()).unwrap();
     symlink(&outside, home.credentials()).unwrap();
