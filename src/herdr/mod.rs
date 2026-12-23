@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -39,7 +39,6 @@ pub struct HerdrClient {
     timeout: Duration,
     max_reply_bytes: u64,
     next_id: Arc<AtomicU64>,
-    command_started: Arc<AtomicBool>,
 }
 
 /// What Herdr says about itself.
@@ -90,7 +89,6 @@ impl HerdrClient {
             timeout: DEFAULT_TIMEOUT,
             max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
             next_id: Arc::new(AtomicU64::new(1)),
-            command_started: Arc::default(),
         }
     }
 
@@ -108,23 +106,7 @@ impl HerdrClient {
         self
     }
 
-    /// A clone that tracks its own commands, apart from every other tool's.
-    pub(crate) fn for_one_tool(&self) -> Self {
-        Self {
-            command_started: Arc::default(),
-            ..self.clone()
-        }
-    }
-
-    /// Whether any part of a [`command`](Self::command) may have reached Herdr
-    /// through this client or a clone of it.
-    pub(crate) fn command_started(&self) -> bool {
-        self.command_started.load(Ordering::Relaxed)
-    }
-
-    /// Sends one read-only request on a fresh connection and decodes its result.
-    ///
-    /// Use [`command`](Self::command) for a request that changes something.
+    /// Sends one request on a fresh connection and decodes its result.
     ///
     /// # Errors
     ///
@@ -135,30 +117,16 @@ impl HerdrClient {
         method: &str,
         params: P,
     ) -> Result<R, HerdrError> {
-        self.request(method, params, false).await
+        self.request(method, params, || ()).await
     }
 
-    /// Like [`call`](Self::call), for a request that changes something in Herdr.
-    ///
-    /// It remembers that the request started to go out, so that a tool can tell
-    /// "failed" from "sent, outcome unknown".
-    ///
-    /// # Errors
-    ///
-    /// As for [`call`](Self::call).
-    pub async fn command<P: Serialize, R: DeserializeOwned>(
+    /// Sends one request, calling `before_write` once connected and just before
+    /// the first byte goes out.
+    pub(crate) async fn request<P: Serialize, R: DeserializeOwned>(
         &self,
         method: &str,
         params: P,
-    ) -> Result<R, HerdrError> {
-        self.request(method, params, true).await
-    }
-
-    async fn request<P: Serialize, R: DeserializeOwned>(
-        &self,
-        method: &str,
-        params: P,
-        is_command: bool,
+        before_write: impl FnOnce(),
     ) -> Result<R, HerdrError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
         // Params that cannot be written as JSON are a bug in the caller, and
@@ -171,7 +139,7 @@ impl HerdrClient {
         .map_err(|e| HerdrError::Io(e.into()))?;
         line.push(b'\n');
 
-        let reply = timeout(self.timeout, self.exchange(&line, is_command))
+        let reply = timeout(self.timeout, self.exchange(&line, before_write))
             .await
             .map_err(|_| HerdrError::Timeout)??;
         decode(&reply, &id)
@@ -189,7 +157,11 @@ impl HerdrClient {
     }
 
     /// Writes one line and reads one line, newline included.
-    async fn exchange(&self, line: &[u8], is_command: bool) -> Result<Vec<u8>, HerdrError> {
+    async fn exchange(
+        &self,
+        line: &[u8],
+        before_write: impl FnOnce(),
+    ) -> Result<Vec<u8>, HerdrError> {
         let mut stream = UnixStream::connect(&self.socket)
             .await
             .map_err(|e| match e.kind() {
@@ -198,10 +170,8 @@ impl HerdrClient {
                 }
                 _ => HerdrError::Io(e),
             })?;
-        if is_command {
-            // Set before writing: a write cut short may still have been read.
-            self.command_started.store(true, Ordering::Relaxed);
-        }
+        // Before, not after: a write cut short may still have been read.
+        before_write();
         stream.write_all(line).await.map_err(HerdrError::Io)?;
 
         let mut reply = Vec::new();

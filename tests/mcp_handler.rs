@@ -7,7 +7,7 @@ use std::{fs, io, os::unix::fs::PermissionsExt, time::Duration};
 use herdr_parrot::{
     Parrot,
     herdr::{HerdrClient, HerdrError},
-    mcp::run_tool,
+    mcp::{ToolHerdr, ToolRunner},
 };
 use rmcp::{
     RoleClient, ServerHandler, ServiceExt,
@@ -235,19 +235,19 @@ async fn read_only_tool_past_its_deadline_says_so() {
 /// A handler with one tool that changes something in Herdr.
 #[derive(Clone)]
 struct Prompter {
-    herdr: HerdrClient,
-    deadline: Duration,
+    tools: ToolRunner,
 }
 
 #[tool_router]
 impl Prompter {
     #[tool(description = "Prompts an agent")]
     async fn prompt(&self) -> CallToolResult {
-        run_tool("prompt", self.deadline, &self.herdr, async |herdr| {
-            herdr.command::<_, Value>("agent.prompt", json!({})).await?;
-            Ok("Sent.".to_owned())
-        })
-        .await
+        self.tools
+            .run("prompt", async |herdr| {
+                herdr.command::<_, Value>("agent.prompt", json!({})).await?;
+                Ok("Sent.".to_owned())
+            })
+            .await
     }
 }
 
@@ -259,7 +259,10 @@ impl ServerHandler for Prompter {
 }
 
 async fn prompt(herdr: HerdrClient, deadline: Duration) -> CallToolResult {
-    let session = Session::start(Prompter { herdr, deadline }).await;
+    let session = Session::start(Prompter {
+        tools: ToolRunner::new(herdr, deadline),
+    })
+    .await;
     let result = session.call("prompt").await;
     session.finish().await;
     result
@@ -292,11 +295,12 @@ async fn side_effect_call_that_fails_after_writing_is_unconfirmed() {
     // error is raised by hand after a real write.
     let herdr = FakeHerdr::start(|_| Reply::Result(json!({}))).unwrap();
     let client = HerdrClient::new(herdr.socket());
-    let result = run_tool("prompt", GENEROUS, &client, async |herdr| {
-        herdr.command::<_, Value>("agent.prompt", json!({})).await?;
-        Err(HerdrError::Io(io::ErrorKind::ConnectionReset.into()))
-    })
-    .await;
+    let result = ToolRunner::new(client, GENEROUS)
+        .run("prompt", async |herdr| {
+            herdr.command::<_, Value>("agent.prompt", json!({})).await?;
+            Err(HerdrError::Io(io::ErrorKind::ConnectionReset.into()))
+        })
+        .await;
     assert_spoken(&result, UNCONFIRMED, false);
 }
 
@@ -326,19 +330,25 @@ async fn side_effect_tool_reports_a_definite_failure_as_an_error() {
 #[tokio::test]
 async fn a_lookup_that_fails_before_the_side_effect_never_claims_it_was_sent() {
     let herdr = FakeHerdr::start(|_| Reply::RawThenHang(Vec::new())).unwrap();
-    // Another tool's side effect on the same client must not leak into this one.
     let client = HerdrClient::new(herdr.socket()).with_timeout(SHORT);
-    let _ = client.command::<_, Value>("agent.prompt", json!({})).await;
+    let tools = ToolRunner::new(client.clone(), GENEROUS);
+    // An earlier run's unconfirmed command must not colour the next run.
+    let earlier = tools
+        .run("prompt", async |herdr| {
+            herdr.command("agent.prompt", json!({})).await
+        })
+        .await;
+    assert_spoken(&earlier, UNCONFIRMED, false);
 
-    let lookup_first = async |herdr: HerdrClient| {
+    let lookup_first = async |herdr: ToolHerdr| {
         herdr.call::<_, Value>("agent.list", json!({})).await?;
         herdr.command::<_, Value>("agent.prompt", json!({})).await?;
         Ok("Sent.".to_owned())
     };
-    let result = run_tool("prompt", GENEROUS, &client, lookup_first).await;
+    let result = tools.run("prompt", lookup_first).await;
     assert_spoken(&result, "Herdr didn't answer in time.", true);
 
-    let client = client.with_timeout(GENEROUS);
-    let result = run_tool("prompt", SHORT, &client, lookup_first).await;
+    let impatient = ToolRunner::new(client.with_timeout(GENEROUS), SHORT);
+    let result = impatient.run("prompt", lookup_first).await;
     assert_spoken(&result, TOO_LONG, true);
 }
