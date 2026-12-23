@@ -1,8 +1,8 @@
 ---
 title: "ADR-003: Discover a pane's Neovim socket by asking the process, not by convention"
 date: 2026-12-22
-status: accepted          # never changed; a newer ADR's `supersedes` marks it replaced
-design: DES-001           # the design that made this decision
+status: proposed          # proposed while its PR is open; accepted at merge, then never changed
+design: DES-003           # the design that made this decision
 supersedes: []            # earlier ADRs this one replaces
 ---
 
@@ -26,9 +26,12 @@ Herdr 0.7.5):
   lookup by name finds nothing.
 - Neovim has no CLI or API that lists other instances' sockets;
   `serverlist()` returns only the calling instance's.
-- The OS knows: `lsof -a -U -p <pid>` lists the listening socket as the only
-  Unix socket with a filesystem path (default or `--listen`); connected
-  sockets have no path.
+- The OS knows which Unix sockets a process holds and their bound paths
+  (`lsof -a -U -p <pid>` on macOS, `/proc/<pid>/fd` and `/proc/net/unix` on
+  Linux). The listening socket is identified by its listen state, not by
+  having a path: a socket accepted from a connected client carries the
+  listener's path too (re-verified on macOS with a client attached: two
+  sockets, one path).
 
 ## Options considered
 
@@ -44,12 +47,12 @@ Herdr 0.7.5):
 ## Decision
 
 Find the socket by asking the OS which Unix sockets the Neovim server process
-holds and keeping the listening one — the one with a filesystem path —
-whatever its name. The OS query sits behind a small `SocketFinder` trait with
-one implementation per OS, chosen at compile time (macOS through `libproc`,
-Linux through `/proc`). There is no name-based fallback. Every candidate is
-validated by connecting and evaluating `v:servername` before it is returned.
-Neovim and nvim-mcp stay unaware of Herdr: no environment variables, no
+holds and keeping those in listen state, whatever their path. The OS query
+sits behind a small `SocketFinder` trait with one implementation per OS,
+chosen at compile time (macOS through `libproc`, Linux through `/proc`).
+There is no name-based fallback. Every candidate is validated by connecting
+and checking that its path is in Neovim's `serverlist()` before it is
+returned. Neovim and nvim-mcp stay unaware of Herdr: no environment variables, no
 plugin, no change to how the user starts Neovim.
 
 ## Consequences
@@ -58,7 +61,7 @@ plugin, no change to how the user starts Neovim.
 - Two OS-specific implementations to maintain, kept behind one trait.
 - On macOS the socket path comes from C unions in `libproc`, so that one
   module needs `unsafe`; the crate's `unsafe_code` lint moves from `forbid` to
-  `deny`, with a single scoped exception.
+  `deny`, with a single scoped exception that a CI check enforces.
 - A process the OS will not describe (another user's, or permission denied)
   yields no socket rather than an error.
 - Windows (named pipes) is out of scope.

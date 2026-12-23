@@ -3,7 +3,7 @@ title: "PRD-001: Voice control for Herdr agents"
 date: 2026-12-13
 status: draft            # draft -> agreed -> in-design -> committed -> accepted
 servedBy: EPIC-001       # tracked in docs/tracker.md
-designs: [DES-001]       # DES-XXX per design session, appended by /dev-design
+designs: [DES-001, DES-002, DES-003]  # DES-XXX per design session, appended by /dev-design
 changelog:
   - 2026-12-13: Moved into the repo from a Claude Doc; stories numbered US-01..US-07
   - 2026-12-13: Acceptance criteria for US-01..US-07; NFR-01 security, NFR-02 responsiveness, NFR-03 spoken brevity
@@ -11,6 +11,7 @@ changelog:
   - 2026-12-13: Rearranging deferred (US-04); no wait limit, the assistant schedules rechecks (US-03 AC-2, AC-6)
   - 2026-12-13: Workspace allowlist dropped from NFR-01
   - 2026-12-13: Stdio port criterion dropped from NFR-01 (transport is a design decision); served by EPIC-001, DES-001 started
+  - 2026-12-22: US-08 OAuth sign-in (DES-002) and US-09 Neovim discovery (DES-003) added after DES-001 review round 1
 ---
 
 # PRD-001: Voice control for Herdr agents
@@ -142,6 +143,41 @@ that an agent needs me.
 - [ ] AC-3: One notification per change of state; an agent that stays blocked
   does not keep notifying.
 
+### US-08: Sign in the Claude app once, approved from my laptop
+As a user, I want to connect the Claude app to Parrot through a normal sign-in
+that I approve with a code shown on my laptop, so that the app connects
+without pasting secret headers and nobody can sign in without access to my
+laptop.
+
+**Acceptance criteria**
+- [ ] AC-1: Given I add Parrot as a custom connector in the Claude app with
+  the client details Parrot gave me, when I sign in and enter the code from my
+  laptop's terminal, then the connector works and status calls answer.
+- [ ] AC-2: Given someone opens the sign-in page without a current code from
+  my laptop, then they cannot complete sign-in; a code works only once and
+  only for a few minutes.
+- [ ] AC-3: When I revoke access from the laptop, then every signed-in client
+  stops working immediately and must sign in again.
+
+### US-09: Reach the Neovim in an agent's pane
+As a user, I want Parrot to find the Neovim editor running in a Herdr pane,
+however I started it, so that editor tools (such as nvim-mcp) can work on what
+I have open without my configuring sockets or changing my Neovim setup.
+
+**Acceptance criteria**
+- [ ] AC-1: Given a pane where I started Neovim normally, when Parrot looks for
+  it, then it finds that Neovim's connection with no change to my Neovim
+  configuration.
+- [ ] AC-2: Given I started Neovim with `--listen <path>`, then Parrot finds
+  that path.
+- [ ] AC-3: Given a pane with no Neovim, then Parrot reports that there is
+  none, not an error.
+
+**Notes**
+- Works on macOS and Linux; Windows is out of scope.
+- What uses the connection (an editor tool exposed to the assistant) is a
+  later story.
+
 ## Non-functional Requirements
 
 ### NFR-01: Security of the exposed endpoint
@@ -193,9 +229,6 @@ _None stated yet._
   client. Claude Code can; whether the Claude app's voice mode can is not yet
   validated.
 - NFR-03: the size limit for a tool result (words or lines).
-- Editor integration: a future need to reach the Neovim running in a pane
-  (for example through nvim-mcp). DES-001 builds Neovim socket discovery as an
-  enabler; the need itself should become a story through /dev-ideate.
 - US-06 depends on Herdr letting a client see an agent's pending question and
   send an answer. Validated on Herdr 0.7.5 with Claude Code for folder-trust,
   bash-permission and multiple-choice questions (see
@@ -211,6 +244,8 @@ _None stated yet._
 | US-05 | — (open) | — | — | — |
 | US-06 | — (open) | — | — | — |
 | US-07 | — (open) | — | — | — |
+| US-08 | DES-002 | EPIC001-F8 | — | — |
+| US-09 | DES-003 | EPIC001-F9 | — | — |
 | NFR-01 | DES-001 | EPIC001-F1 | — | — |
 | NFR-02 | DES-001 | EPIC001-F1 | — | — |
 | NFR-03 | — (open) | — | — | — |

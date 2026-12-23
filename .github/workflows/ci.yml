@@ -11,7 +11,13 @@ env:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    # GitHub-hosted only: this repository is public, so pull requests from
+    # forks must never run on a self-hosted machine.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain from rust-toolchain.toml

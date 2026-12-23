@@ -1,7 +1,7 @@
 ---
 title: "ADR-001: Authenticate clients with a static bearer token, not OAuth"
 date: 2026-12-14
-status: accepted          # never changed; a newer ADR's `supersedes` marks it replaced
+status: proposed          # proposed while its PR is open; accepted at merge, then never changed
 design: DES-001           # the design that made this decision
 supersedes: []            # earlier ADRs this one replaces
 ---
@@ -47,7 +47,8 @@ authorization server.
 Clients authenticate with a single static bearer token. `herdr-parrot init`
 generates it from a cryptographically secure source, prints it once for the
 user to paste into each client, and stores it in Parrot's configuration folder
-(`~/.config/herdr-parrot/token`) with owner-only permissions — never in the
+(`~/.config/herdr-parrot/credentials`, separate from the versionable
+`config.toml`) with owner-only permissions, written atomically — never in the
 repository. The server refuses to start without it and compares the presented
 token in constant time. `herdr-parrot rotate-token` replaces it, and the old
 token stops working at once. OAuth is not built: for one user on two clients its

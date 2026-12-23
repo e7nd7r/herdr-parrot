@@ -20,6 +20,8 @@ Status values: `open` · `in-design` · `designed` · `in-progress` · `done` ·
 | EPIC001-F5: Answering agents' questions | US-06 | — | open |
 | EPIC001-F6: Organizing workspaces | US-04 | — | open |
 | EPIC001-F7: Push alerts | US-07 | — | open |
+| EPIC001-F8: OAuth sign-in with a one-time code | US-08, NFR-01 | [DES-002](designs/DES-002-oauth.md) | in-design |
+| EPIC001-F9: Neovim socket discovery | US-09 | [DES-003](designs/DES-003-nvim-socket-discovery.md) | in-design |
 
 ## EPIC001-F1 tasks
 

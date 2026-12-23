@@ -1,5 +1,7 @@
 //! Drives the server through a real MCP client over an in-memory duplex pipe.
 
+use std::time::Duration;
+
 use herdr_parrot::Parrot;
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 
@@ -30,7 +32,13 @@ async fn lists_and_calls_echo_tool() -> anyhow::Result<()> {
     let text = result.content[0].as_text().map(|t| t.text.as_str());
     assert_eq!(text, Some("polly"));
 
+    // Closing the client must let the server finish on its own and cleanly;
+    // aborting the task would hide a server-side error or a hang.
     client.cancel().await?;
-    server.abort();
+    let finished = tokio::time::timeout(Duration::from_secs(1), server).await;
+    assert!(
+        matches!(finished, Ok(Ok(Ok(())))),
+        "server did not shut down cleanly: {finished:?}"
+    );
     Ok(())
 }
