@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use herdr_parrot::oauth::authorize::{RateLimiter, SignInCheck, SignInCode};
+use herdr_parrot::oauth::authorize::{MAX_ADDRESSES, RateLimiter, SignInCheck, SignInCode};
 use tokio::task::JoinSet;
 
 const MINUTE: Duration = Duration::from_mins(1);
@@ -98,7 +98,7 @@ async fn twenty_parallel_wrong_guesses_check_at_most_five() {
 
 #[test]
 fn five_attempts_per_address_in_any_ten_minutes() {
-    let limiter = RateLimiter::default();
+    let limiter = RateLimiter::new(5);
     let start = Instant::now();
     let ip: IpAddr = "203.0.113.7".parse().unwrap();
     for minute in 0..5 {
@@ -109,4 +109,19 @@ fn five_attempts_per_address_in_any_ten_minutes() {
     // The first attempt has left the window; refused ones never entered it.
     assert!(limiter.allow(ip, start + 10 * MINUTE));
     assert!(!limiter.allow(ip, start + 10 * MINUTE));
+}
+
+#[test]
+fn the_limiter_remembers_a_bounded_number_of_addresses() {
+    let limiter = RateLimiter::new(5);
+    let start = Instant::now();
+    let address = |n: usize| IpAddr::from(u32::try_from(n).unwrap().to_be_bytes());
+    for n in 0..MAX_ADDRESSES {
+        assert!(limiter.allow(address(n), start));
+    }
+    // Full: strangers are refused, known addresses keep their allowance.
+    assert!(!limiter.allow(address(MAX_ADDRESSES), start + 9 * MINUTE));
+    assert!(limiter.allow(address(0), start + 9 * MINUTE));
+    // Addresses whose attempts have all left the window make room again.
+    assert!(limiter.allow(address(MAX_ADDRESSES), start + 11 * MINUTE));
 }

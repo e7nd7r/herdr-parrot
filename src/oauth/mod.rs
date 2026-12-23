@@ -27,7 +27,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 
 use access::ServerIdentity;
-use authorize::{RateLimiter, SignInCode};
+use authorize::{MAX_APPROVALS, MAX_PAGES, RateLimiter, SignInCode};
 use cimd::ClientDocuments;
 use state::StateStore;
 use token::{GrantError, TokenService};
@@ -45,7 +45,8 @@ struct Shared {
     clients: ClientDocuments,
     tokens: TokenService,
     sign_in: SignInCode,
-    limiter: RateLimiter,
+    approvals: RateLimiter,
+    pages: RateLimiter,
 }
 
 impl OAuth {
@@ -58,7 +59,8 @@ impl OAuth {
             identity,
             clients,
             sign_in: SignInCode::default(),
-            limiter: RateLimiter::default(),
+            approvals: RateLimiter::new(MAX_APPROVALS),
+            pages: RateLimiter::new(MAX_PAGES),
         }))
     }
 

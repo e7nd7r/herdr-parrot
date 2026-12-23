@@ -147,7 +147,8 @@ done | sort -k2 -n |
 | `401` | The client is not signed in, its sign-in was revoked, or `signing.key` is unreadable. |
 | The page says the app is not accepted | Its host is not in `oauth_client_hosts`, or Parrot could not fetch its description. The log says which host failed. |
 | "That code is not valid" | It expired, was used, or was mistyped 5 times. Run `herdr-parrot auth code` again. |
-| `429` on the page | More than 5 attempts from one address in 10 minutes. |
+| `429` on the page | One address approved more than 5 times or opened the page more than 30 times in 10 minutes. |
+| The page could not check the app | The laptop is offline, the app's host did not answer, or too many strangers are opening the page. |
 | "another herdr-parrot is running" | `serve` is already running, or must be stopped before `init --force`. |
 | `405` on `GET` | Expected: Parrot keeps no sessions and offers no event stream. |
 | "Herdr isn't running on the laptop." | Herdr is stopped, or uses another socket. |

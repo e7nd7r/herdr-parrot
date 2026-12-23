@@ -638,6 +638,28 @@ async fn a_sixth_post_from_one_address_is_429_and_not_counted_as_a_guess() {
     assert!(log().text().contains("rate-limited"));
 }
 
+#[tokio::test]
+async fn opening_the_page_is_limited_per_address_before_any_fetch() {
+    let app = App::start().await;
+    let params = app.authorize_params("app", HOSTED);
+    let page = format!("/authorize?{}", encode(&params));
+    let unknown = with(&params, "client_id", &app.client("missing"));
+    let unknown = format!("/authorize?{}", encode(&unknown));
+    let open = async |target: &str, ip: &str| {
+        let headers = [HOST, ("X-Forwarded-For", ip)];
+        send(app.addr, "GET", target, &headers, "").await.unwrap()
+    };
+    for _ in 0..30 {
+        assert_page(&open(&unknown, "203.0.113.1").await, 400);
+    }
+    assert_page(&open(&page, "203.0.113.1").await, 429);
+    assert_eq!(app.fetches.load(Ordering::SeqCst), 0);
+    assert_page(&open(&page, "203.0.113.2").await, 200);
+    // Opening pages does not use up the attempts to approve.
+    let code = app.sign_in_code().await;
+    assert_approved(&app.approve_from("203.0.113.1", &params, &code).await);
+}
+
 // The token endpoint
 
 #[tokio::test]

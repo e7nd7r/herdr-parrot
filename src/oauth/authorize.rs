@@ -25,7 +25,9 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
 use super::{
-    OAuth, Outcome, Params, random_bytes, random_token,
+    OAuth, Outcome, Params,
+    cimd::CimdError,
+    random_bytes, random_token,
     redirect::{self, AllowedRedirect},
     sha256_hex, unix_now,
 };
@@ -299,24 +301,60 @@ impl SignInCode {
     }
 }
 
-const MAX_ATTEMPTS: usize = 5;
-const ATTEMPT_WINDOW: Duration = Duration::from_mins(10);
+/// Attempts to approve a sign-in, per address and window.
+pub(super) const MAX_APPROVALS: usize = 5;
+/// Times the page may be opened, per address and window. Looser: opening it
+/// checks no code, but may cause a fetch.
+pub(super) const MAX_PAGES: usize = 30;
+const WINDOW: Duration = Duration::from_mins(10);
+const SWEEP_INTERVAL: Duration = Duration::from_mins(1);
+/// Addresses a [`RateLimiter`] remembers. Bounds its memory and the time a
+/// sweep can hold up other requests.
+pub const MAX_ADDRESSES: usize = 10_000;
 
-/// Limits sign-in attempts per client address.
+/// Limits requests per client address in any 10 minutes.
+pub struct RateLimiter {
+    max_requests: usize,
+    seen: StdMutex<Seen>,
+}
+
 #[derive(Default)]
-pub struct RateLimiter(StdMutex<HashMap<IpAddr, Vec<Instant>>>);
+struct Seen {
+    requests: HashMap<IpAddr, Vec<Instant>>,
+    swept_at: Option<Instant>,
+}
 
 impl RateLimiter {
-    /// Records an attempt, unless the address has used up its attempts.
+    /// Allows `max_requests` per address.
+    #[must_use]
+    pub fn new(max_requests: usize) -> Self {
+        Self {
+            max_requests,
+            seen: StdMutex::default(),
+        }
+    }
+
+    /// Records a request, unless the address has used up its allowance. While
+    /// the limiter is full, addresses it does not know are refused.
     pub fn allow(&self, address: IpAddr, now: Instant) -> bool {
         // Every update leaves the map consistent, so a panic elsewhere is harmless.
-        let mut attempts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        attempts.retain(|_, times| {
-            times.retain(|time| now.duration_since(*time) < ATTEMPT_WINDOW);
-            !times.is_empty()
-        });
-        let times = attempts.entry(address).or_default();
-        let allowed = times.len() < MAX_ATTEMPTS;
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let recent = |time: &Instant| now.duration_since(*time) < WINDOW;
+        // By time alone, not whenever the map is full: a flood that keeps it
+        // full must not make every request walk it.
+        let sweep_due = seen
+            .swept_at
+            .is_none_or(|swept_at| now.duration_since(swept_at) >= SWEEP_INTERVAL);
+        if sweep_due {
+            seen.swept_at = Some(now);
+            seen.requests.retain(|_, times| times.iter().any(recent));
+        }
+        if seen.requests.len() >= MAX_ADDRESSES && !seen.requests.contains_key(&address) {
+            return false;
+        }
+        let times = seen.requests.entry(address).or_default();
+        times.retain(recent);
+        let allowed = times.len() < self.max_requests;
         if allowed {
             times.push(now);
         }
@@ -364,8 +402,15 @@ enum Refusal {
 /// `GET /authorize`: shows the page. Never approves anything.
 pub(super) async fn show(
     State(oauth): State<OAuth>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     query: Result<Query<Vec<(String, String)>>, QueryRejection>,
 ) -> Response {
+    // Before anything else, because an unknown client causes a fetch.
+    let address = client_address(peer, &headers);
+    if !oauth.0.pages.allow(address, Instant::now()) {
+        return too_many_requests();
+    }
     let params = Params(query.map_or_else(|_| Vec::new(), |Query(params)| params));
     match validate(&oauth, &params).await {
         Ok(request) => page(&oauth, &request, StatusCode::OK, None),
@@ -383,10 +428,8 @@ pub(super) async fn approve(
 ) -> Response {
     // Before anything else, so that a flood costs neither fetches nor guesses.
     let address = client_address(peer, &headers);
-    if !oauth.0.limiter.allow(address, Instant::now()) {
-        let message = "Too many attempts. Wait 10 minutes and try again.";
-        let response = error_page(StatusCode::TOO_MANY_REQUESTS, message);
-        return Outcome::RATE_LIMITED.mark(response);
+    if !oauth.0.approvals.allow(address, Instant::now()) {
+        return too_many_requests();
     }
     let params = Params(form.map_or_else(|_| Vec::new(), |Form(params)| params));
     let request = match validate(&oauth, &params).await {
@@ -435,8 +478,15 @@ async fn validate(oauth: &OAuth, params: &Params) -> Result<ValidRequest, Refusa
     let Some(client_id) = params.one("client_id") else {
         return Err(unknown_client);
     };
-    let Ok(client) = oauth.0.clients.get(client_id).await else {
-        return Err(unknown_client);
+    let client = match oauth.0.clients.get(client_id).await {
+        Ok(client) => client,
+        // The app may be fine, so do not say that it is not accepted.
+        Err(CimdError::Busy | CimdError::Unreachable) => {
+            return Err(Refusal::Page(
+                "herdr-parrot could not check this app right now. Try again in a minute.",
+            ));
+        }
+        Err(_) => return Err(unknown_client),
     };
     let redirect = params
         .one("redirect_uri")
@@ -513,6 +563,11 @@ fn page(
 fn error_page(status: StatusCode, message: &str) -> Response {
     let html = document(&format!("<p role=\"alert\">{}</p>\n", escape(message)));
     (status, CONSENT_HEADERS, html).into_response()
+}
+
+fn too_many_requests() -> Response {
+    let message = "Too many attempts. Wait 10 minutes and try again.";
+    Outcome::RATE_LIMITED.mark(error_page(StatusCode::TOO_MANY_REQUESTS, message))
 }
 
 fn refuse(oauth: &OAuth, refusal: Refusal) -> Response {
