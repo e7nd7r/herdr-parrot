@@ -2,8 +2,10 @@
 //! Client ID Metadata Document, sign-in approved at the laptop.
 
 pub mod access;
+pub mod authorize;
 pub mod redirect;
 pub mod state;
+pub mod token;
 
 use std::fmt::Write as _;
 
