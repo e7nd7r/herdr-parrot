@@ -119,6 +119,25 @@ async fn finds_a_terminal_neovim_on_its_default_socket() {
 
 #[tokio::test]
 #[ignore = "needs nvim"]
+async fn finds_a_neovim_started_through_a_symlink() {
+    // Headless, because a terminal Neovim starts its server as `nvim` anyway.
+    let command = r#"ln -s "$(command -v nvim)" vim
+        ./vim -u NONE -i NONE -n --headless --listen "$PWD/v.sock""#;
+    let pane = Pane::run("symlink", command);
+    assert_eq!(pane.wait_for_socket().await, pane.dir.join("v.sock"));
+}
+
+#[tokio::test]
+#[ignore = "needs nvim and bash"]
+async fn finds_a_wrapped_neovim_that_keeps_its_first_argument() {
+    let command = r#"cp -L "$(command -v nvim)" .nvim-wrapped
+        bash -c 'exec -a nvim ./.nvim-wrapped -u NONE -i NONE -n --headless --listen "$PWD/w.sock"'"#;
+    let pane = Pane::run("wrapped", command);
+    assert_eq!(pane.wait_for_socket().await, pane.dir.join("w.sock"));
+}
+
+#[tokio::test]
+#[ignore = "needs nvim"]
 async fn finds_an_absolute_listen_path() {
     let pane = Pane::run(
         "absolute",

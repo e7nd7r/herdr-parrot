@@ -3,10 +3,16 @@
 //! The operating system is asked which Unix sockets Neovim listens on, so any
 //! `--listen` path is found and Neovim needs no configuration.
 
-use std::{io, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::{collections::HashSet, path::Path};
+use std::collections::HashSet;
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tokio::{
@@ -120,7 +126,10 @@ fn candidate_sockets(
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&pids),
         true,
-        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always)
+            .with_cwd(UpdateKind::Always),
     );
     let processes: Vec<tree::Process> = descendants
         .into_iter()
@@ -129,7 +138,11 @@ fn candidate_sockets(
             Some(tree::Process {
                 pid,
                 depth,
-                is_nvim: process.name() == "nvim",
+                is_nvim: is_nvim(
+                    process.cmd().first().map(OsString::as_os_str),
+                    process.exe(),
+                    process.cwd(),
+                ),
                 is_embedded: process.cmd().iter().any(|arg| arg == "--embed"),
             })
         })
@@ -164,6 +177,31 @@ fn sockets_of(
         Some(error) if !any_answered => Err(error),
         _ => Ok(sockets),
     }
+}
+
+/// Whether a process started as `argv0` from the executable `exe`, and working
+/// in `cwd`, is Neovim.
+///
+/// The process name is not enough: a symlink such as `vim` or a wrapper's
+/// binary such as `.nvim-wrapped` gives it another one. A wrong match does no
+/// harm, since its sockets still have to be confirmed by Neovim itself.
+fn is_nvim(argv0: Option<&OsStr>, exe: Option<&Path>, cwd: Option<&Path>) -> bool {
+    let named_nvim = |path: &Path| path.file_name() == Some(OsStr::new("nvim"));
+    if argv0.is_some_and(|argv0| named_nvim(Path::new(argv0))) {
+        return true;
+    }
+    let Some(exe) = exe else {
+        return false;
+    };
+    // macOS reports the path that was run: possibly a symlink, and relative if
+    // it was typed that way. A relative one means nothing in this process's
+    // own directory, so without `cwd` only its name is looked at.
+    let path = cwd.map_or_else(|| exe.to_path_buf(), |cwd| cwd.join(exe));
+    let resolved = path
+        .is_absolute()
+        .then(|| path.canonicalize().ok())
+        .flatten();
+    named_nvim(resolved.as_deref().unwrap_or(exe))
 }
 
 /// Replaces the error for a process that exited or may not be inspected with
@@ -271,6 +309,40 @@ mod tests {
             matches!(&found, Err(DiscoveryError::Os(e)) if e == "failed for 1"),
             "{found:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn neovim_is_recognized_by_its_first_argument_or_resolved_executable() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("parrot-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let (real, link) = (dir.join("nvim"), dir.join("vim"));
+        std::fs::write(&real, "")?;
+        std::os::unix::fs::symlink(&real, &link)?;
+        let nvim = |argv0: &str, exe: &Path| is_nvim(Some(OsStr::new(argv0)), Some(exe), None);
+
+        let plain = nvim("nvim", &real);
+        let symlinked = nvim("vim", &link);
+        let relative = |cwd| is_nvim(Some(OsStr::new("./vim")), Some(Path::new("./vim")), cwd);
+        let relative_in_its_cwd = relative(Some(&dir));
+        let relative_without_cwd = relative(None);
+        std::fs::remove_dir_all(&dir)?;
+        assert!(plain);
+        assert!(symlinked);
+        assert!(relative_in_its_cwd);
+        assert!(!relative_without_cwd);
+
+        // A wrapper that keeps the name it was called by.
+        let wrapped = Path::new("/nix/bin/.nvim-wrapped");
+        assert!(nvim("/usr/bin/nvim", wrapped));
+        // The binary was replaced while running, so it cannot be resolved.
+        assert!(nvim("vim", Path::new("/gone/nvim")));
+        assert!(is_nvim(Some(OsStr::new("nvim")), None, None));
+
+        assert!(!nvim(".nvim-wrapped", wrapped));
+        assert!(!nvim("nvim-qt", Path::new("/gone/nvim-qt")));
+        assert!(!is_nvim(None, None, None));
+        Ok(())
     }
 
     struct SlowFinder;
