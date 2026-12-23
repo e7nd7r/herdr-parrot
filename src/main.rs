@@ -1,4 +1,5 @@
 //! Binary entry point: serves the Herdr MCP server over stdio.
+#![forbid(unsafe_code)]
 
 use anyhow::Result;
 use herdr_parrot::Parrot;

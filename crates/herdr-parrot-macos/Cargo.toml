@@ -1,0 +1,22 @@
+[package]
+name = "herdr-parrot-macos"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Safe wrappers over the macOS process-inspection calls Herdr Parrot needs"
+publish = false
+
+# Target-gated so that building the workspace elsewhere compiles an empty crate
+# instead of these macOS-only dependencies.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.192"
+libproc = "0.15.0"
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"

@@ -21,7 +21,7 @@ Status values: `open` · `in-design` · `designed` · `in-progress` · `done` ·
 | EPIC001-F6: Organizing workspaces | US-04 | — | open |
 | EPIC001-F7: Push alerts | US-07 | — | open |
 | EPIC001-F8: OAuth sign-in with a one-time code | US-08, US-05 AC-1/AC-2, NFR-01 | [DES-002](designs/DES-002-oauth.md) | designed |
-| EPIC001-F9: Neovim socket discovery | US-09 | [DES-003](designs/DES-003-nvim-socket-discovery.md) | designed |
+| EPIC001-F9: Neovim socket discovery | US-09 | [DES-003](designs/DES-003-nvim-socket-discovery.md) | in-progress |
 
 ## EPIC001-F1 tasks
 
@@ -33,8 +33,9 @@ Filled in when DES-002 is approved.
 
 ## EPIC001-F9 tasks
 
-Filled in when DES-003 is approved.
-
 | Task | Status |
 |------|--------|
+| T1: Workspace and macOS wrapper crate | done |
+| T2: Platform finders | done |
+| T3: Walk, candidates and validation | done |
 | Restore macOS CI (`macos-latest` in the CI matrix) so CI builds, lints and tests `herdr-parrot-macos` | open |
