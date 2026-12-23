@@ -30,6 +30,9 @@ jobs:
         with:
           # The secret scan reads every commit, not just the last one.
           fetch-depth: 0
+          # Later steps run build scripts and proc macros of every dependency;
+          # none of them needs the token.
+          persist-credentials: false
       - name: Scan the history for secrets
         env:
           GITLEAKS_VERSION: 8.30.1
