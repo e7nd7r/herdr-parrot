@@ -19,6 +19,7 @@ changelog:
   - 2026-12-14 (v1): Initial draft; revised in review round 1 (Neovim discovery split out to DES-003, OAuth to DES-002) and round 2 (host and Origin guard, public_url, log filters, ssh-style permission rule)
   - 2026-12-23 (v1): Note that F8 retires `credentials`
   - 2026-12-23 (v1): Changes found while implementing, agreed with the owner: an error reply with an empty id is `Remote`; side-effect tools report "sent, but no confirmation yet" for any unconfirmed Herdr call, not only at the tool deadline; `O_NOFOLLOW` dropped as redundant with `create_new`; gitleaks named as the CI secret scan
+  - 2026-12-23 (v1): Recorded as built: `HerdrClient::command` marks calls that change something, `public_url` may carry a port, two more settings in the default `config.toml`, and the file structure
 ---
 
 # DES-001: Foundation — an authenticated remote MCP endpoint in front of Herdr
@@ -252,6 +253,12 @@ public_url = ""
 # always allowed; a request whose Host is none of these is rejected before
 # anything else runs, which protects against DNS rebinding.
 allowed_hosts = []
+
+# Longest a tool may take, in seconds.
+tool_deadline_secs = 10
+
+# Largest reply accepted from Herdr, in megabytes.
+herdr_max_reply_mb = 8
 ```
 
 Settings are loaded with `figment`, each layer overriding the one before:
@@ -267,7 +274,7 @@ then extracted into one serde struct:
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub listen: SocketAddr,          // default 127.0.0.1:8787
-    pub public_url: Option<String>,  // default none; checked at startup: https, host only, no path
+    pub public_url: Option<String>,  // default none; checked at startup: https, host and optional port, no path
     pub allowed_hosts: Vec<String>,  // default []: loopback is always added
     pub tool_deadline_secs: u64,     // default 10: whole-tool limit, unless a tool sets its own
     pub herdr_max_reply_mb: u32,     // default 8: largest reply line read from Herdr
@@ -324,6 +331,13 @@ impl HerdrClient {
 
     /// One request on a fresh connection. No ping, no version check.
     pub async fn call<P: Serialize, R: DeserializeOwned>(
+        &self, method: &str, params: P,
+    ) -> Result<R, HerdrError>;
+
+    /// Like `call`, for a method that changes something in Herdr. Remembers
+    /// that the write started, so the tool can answer "sent, but no
+    /// confirmation yet"; a failed lookup before it is still a plain error.
+    pub async fn command<P: Serialize, R: DeserializeOwned>(
         &self, method: &str, params: P,
     ) -> Result<R, HerdrError>;
 
@@ -498,6 +512,7 @@ src/
   lib.rs
   cli.rs
   config.rs
+  logging.rs         # RUST_LOG filter and the fixed cap
   speech.rs
   herdr/
     mod.rs           # HerdrClient, HerdrInfo
@@ -505,11 +520,14 @@ src/
   http/
     mod.rs           # app builder, serve
     auth.rs          # bearer middleware
+    guard.rs         # Host and Origin check
   mcp/
     mod.rs           # Parrot handler, identity, instructions
     status.rs        # parrot_status
 tests/
-  support/fake_herdr.rs   # scripted Unix-socket server
+  support/           # scripted fake Herdr, throwaway home folder, bare HTTP client
+  config.rs
+  end_to_end.rs      # the real binary: init, serve, tool call, rotation, Ctrl-C
   herdr_client.rs
   http_auth.rs
   mcp_handler.rs

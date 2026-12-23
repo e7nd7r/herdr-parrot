@@ -13,7 +13,7 @@ Status values: `open` · `in-design` · `designed` · `in-progress` · `done` ·
 
 | Feature | Serves | Design | Status |
 |---------|--------|--------|--------|
-| EPIC001-F1: Foundation — remote MCP endpoint with auth, reaching Herdr | NFR-01, NFR-02, US-05 AC-3 | [DES-001](designs/DES-001-foundation.md) | designed |
+| EPIC001-F1: Foundation — remote MCP endpoint with auth, reaching Herdr | NFR-01, NFR-02, US-05 AC-3 | [DES-001](designs/DES-001-foundation.md) | in-progress |
 | EPIC001-F2: Agent status | US-01 | — | open |
 | EPIC001-F3: Readout of an agent's last message | US-02 | — | open |
 | EPIC001-F4: Prompting and agreed names | US-03 | — | open |
@@ -25,7 +25,13 @@ Status values: `open` · `in-design` · `designed` · `in-progress` · `done` ·
 
 ## EPIC001-F1 tasks
 
-Filled in when DES-001 is approved.
+| Task | Status |
+|------|--------|
+| T1: Herdr client | in-progress |
+| T2: Configuration and token | in-progress |
+| T3: HTTP and authentication | in-progress |
+| T4: MCP handler and status tool | in-progress |
+| T5: Deployment guide and walking-skeleton demo | in-progress |
 
 ## EPIC001-F8 tasks
 
