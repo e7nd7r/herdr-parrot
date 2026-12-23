@@ -4,6 +4,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 use super::TempDir;
@@ -49,13 +51,33 @@ impl Home {
 
     /// Runs the binary with `args` to its end.
     pub fn run(&self, args: &[&str]) -> Output {
-        self.command(args).output().unwrap()
+        finish(&mut self.command(args))
     }
 
     /// The home folder itself.
     pub fn path(&self) -> &Path {
         self.0.path()
     }
+}
+
+/// Runs `command` to its end, which must come soon: a `serve` that should have
+/// refused would otherwise run, and block the test, forever.
+pub fn finish(command: &mut Command) -> Output {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            let output = child.wait_with_output().unwrap();
+            panic!("still running after 10 s: {output:?}");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    child.wait_with_output().unwrap()
 }
 
 /// The token stored in `credentials`.

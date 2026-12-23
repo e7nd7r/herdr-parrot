@@ -12,7 +12,7 @@ use std::{
 };
 
 use herdr_parrot::config::{ConfigDir, Settings};
-use support::home::{Home, token_in};
+use support::home::{Home, finish, token_in};
 
 trait ServeChecks {
     fn assert_serve_refuses(&self, reason: &str);
@@ -186,6 +186,27 @@ fn a_failed_write_leaves_no_temporary_file() {
 }
 
 #[test]
+fn rotate_token_still_prints_the_token_when_the_folder_cannot_be_synced() {
+    let home = Home::initialized();
+    let old = token_in(&home.credentials());
+    // Files can be created and renamed in a folder without read permission, but
+    // it cannot be opened, so only the final sync fails.
+    set_mode(&home.folder(), 0o300);
+    let output = home.run(&["rotate-token"]);
+    set_mode(&home.folder(), 0o700);
+
+    assert!(output.status.success(), "{output:?}");
+    let new = token_in(&home.credentials());
+    assert_ne!(new, old);
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&new));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("WARN") && !stderr.contains(&new),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn rotate_token_without_credentials_points_to_init() {
     assert_refused(&Home::new().run(&["rotate-token"]), "herdr-parrot init");
 }
@@ -245,11 +266,10 @@ fn serve_refuses_a_non_loopback_address_and_the_environment_beats_the_file() {
     home.assert_serve_refuses("loopback");
 
     fs::write(&config, "listen = \"127.0.0.1:8787\"\n").unwrap();
-    let output = home
-        .command(&["serve"])
-        .env("HERDR_PARROT_LISTEN", "0.0.0.0:0")
-        .output()
-        .unwrap();
+    let output = finish(
+        home.command(&["serve"])
+            .env("HERDR_PARROT_LISTEN", "0.0.0.0:0"),
+    );
     assert_refused(&output, "loopback");
 }
 
@@ -264,11 +284,7 @@ fn serve_refuses_a_public_url_that_is_not_a_bare_https_origin() {
         "https://parrot.example.com#a",
         "https://user@parrot.example.com",
     ] {
-        let output = home
-            .command(&["serve"])
-            .env("HERDR_PARROT_PUBLIC_URL", bad)
-            .output()
-            .unwrap();
+        let output = finish(home.command(&["serve"]).env("HERDR_PARROT_PUBLIC_URL", bad));
         assert_refused(&output, "public_url");
     }
 }
@@ -283,6 +299,19 @@ fn serve_refuses_an_allowed_host_that_could_never_match() {
         )
         .unwrap();
         home.assert_serve_refuses("allowed_hosts");
+    }
+}
+
+#[test]
+fn serve_refuses_limits_of_zero() {
+    let home = Home::initialized();
+    for setting in ["tool_deadline_secs", "herdr_max_reply_mb"] {
+        fs::write(
+            home.folder().join("config.toml"),
+            format!("{setting} = 0\n"),
+        )
+        .unwrap();
+        home.assert_serve_refuses(&format!("{setting} must be at least 1"));
     }
 }
 

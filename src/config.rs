@@ -118,6 +118,13 @@ impl Settings {
         if !self.listen.ip().is_loopback() {
             return Err(ConfigError::NotLoopback(self.listen));
         }
+        // At zero the server would look healthy while every tool call failed.
+        if self.tool_deadline_secs == 0 {
+            return Err(ConfigError::ZeroLimit("tool_deadline_secs"));
+        }
+        if self.herdr_max_reply_mb == 0 {
+            return Err(ConfigError::ZeroLimit("herdr_max_reply_mb"));
+        }
         self.public_hosts().map(drop)
     }
 }
@@ -197,6 +204,9 @@ pub enum ConfigError {
     /// The listen address could be reached from other machines.
     #[error("listen must be a loopback address, not {0}")]
     NotLoopback(SocketAddr),
+    /// A limit of zero would fail every tool call.
+    #[error("{0} must be at least 1")]
+    ZeroLimit(&'static str),
     /// `public_url` is not a bare https origin.
     #[error("public_url must be https with a host and no path, like https://laptop.example.ts.net")]
     PublicUrl,
@@ -333,9 +343,15 @@ impl ConfigDir {
             return Err(io_error(&target)(e));
         }
         // The rename lives in the folder, so the folder must reach the disk too.
-        File::open(&self.0)
-            .and_then(|folder| folder.sync_all())
-            .map_err(io_error(&self.0))
+        // Some filesystems cannot sync a folder. The old token is already gone
+        // by now, so failing here would keep the new one from the user.
+        if let Err(error) = File::open(&self.0).and_then(|folder| folder.sync_all()) {
+            tracing::warn!(
+                %error,
+                "the new token is in place, but a power failure right now could undo it"
+            );
+        }
+        Ok(())
     }
 
     /// Loads the settings: defaults, then `config.toml`, then `HERDR_PARROT_*`.
