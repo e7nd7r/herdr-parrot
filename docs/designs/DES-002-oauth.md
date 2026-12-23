@@ -18,6 +18,7 @@ supersedes: []
 changelog:
   - 2026-12-22 (v1): Initial draft from review round 1 of DES-001; revised in review round 2 (CIMD instead of a pre-registered client, loopback redirects, public_url, single writer, refresh families); final pass (Claude Code's CIMD confirmed, redirect host and loopback warning on the consent page)
   - 2026-12-23 (v1): OAuth state split by content: `signing.key` and `tokens.json` replace `credentials`, lock renamed `state.lock`
+  - 2026-12-23 (v1): Startup checks clarified during implementation: the folder is refused for any group or other permission bit instead of "not 0700", since stricter modes expose nothing (a write that fails for lack of owner permission says so); the hint is `init --force` when either state file exists, since plain `init` refuses then
 ---
 
 # DES-002: OAuth — sign in Claude clients with a one-time code
@@ -224,12 +225,17 @@ hold the lock while writing the files. Two writers never interleave, so a revoke
 by a concurrent refresh.
 
 **Startup.** `serve` refuses to start, naming the fix, when:
-- `signing.key` or `tokens.json` is missing or malformed: "run
+- `signing.key` and `tokens.json` are both missing: "run
   `herdr-parrot init`";
-- either file is readable or writable by group or others, or the folder is
-  not 0700 (DES-001's ssh-style rule);
+- one of them is missing, or either is malformed: "run
+  `herdr-parrot init --force`", because plain `init` refuses when either file
+  exists. Every client must then sign in again;
+- either file or the folder has any group or other permission bit (DES-001's
+  ssh-style rule). A stricter folder mode such as 0500 exposes nothing, so it
+  is accepted here; writes then fail with an error that names the folder and
+  says it needs owner write permission;
 - a `credentials` file from the first iteration is still there: "run
-  `herdr-parrot init --force`".
+  `herdr-parrot init --force`". This is checked before missing files.
 
 Then it prunes expired entries from `tokens.json` and starts listening.
 Nothing reads `credentials` or a static `token` any more, so a leftover
@@ -490,7 +496,9 @@ tests/
   revoked), refresh rotation, refresh reuse (family revoked), a revoke racing
   a refresh (the token stays revoked), `auth revoke` emptying `tokens.json`
   and rotating `signing.key`, pruning at startup, `serve` refusing a loose
-  mode on either file or the folder, `serve` refusing a leftover
+  mode on either file or the folder, a write into a folder without owner write
+  permission naming the folder, the `init` hint when both files are missing and
+  the `init --force` hint when either exists, `serve` refusing a leftover
   `credentials` with the `init --force` hint, and `init --force` writing both
   files and deleting `credentials`; an end-to-end test runs the whole flow in
   process.
@@ -509,6 +517,8 @@ tests/
 | Where do issuer, resource and audience come from? | `public_url` in `config.toml`, never `Host` | Tunnels choose what `Host` to forward, and loopback speaks plain HTTP. |
 | How is sign-in approved? | A one-time code from `herdr-parrot auth code`, single use, 5 minutes, 5 checked attempts | Only someone at the laptop can approve; no auto-approval. |
 | Where is OAuth state stored? | `signing.key` and `tokens.json`, both 0600; `credentials` retired | Each file holds one kind of state; with CIMD there are no client credentials. |
+| Which folder modes are refused? | Any group or other permission bit; stricter than 0700 is accepted, and a write that needs owner permission says so | Only access by others exposes the secrets. |
+| Which hint for missing or malformed state? | `init` when both files are missing, `init --force` when either exists | Plain `init` refuses when either file exists, so its hint would lead nowhere. |
 | Who writes the state files? | `serve` alone while it runs (`state.lock` + mutex); the CLI goes through `control.sock` | Atomic rename prevents torn files, not lost updates. |
 | Brute force on the sign-in code? | Mutex around check-and-increment; 5 attempts; 5 POSTs per IP per 10 minutes | Parallel guesses cannot exceed the limit; burning the code needs many addresses. |
 | Access tokens? | HMAC-SHA256, 1 hour, `iss`/`aud`/`client_id`, MAC checked first with `verify_slice`, no skew | Nothing on disk; constant time; issuer and verifier share a clock. |
