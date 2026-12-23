@@ -89,14 +89,40 @@ fn forced_initialize_replaces_both_files_and_deletes_credentials() {
 }
 
 #[test]
-fn startup_refuses_missing_files_and_says_to_run_init() {
+fn startup_without_any_state_says_to_run_init() {
+    let dir = TempDir::new();
+    let err = check_startup(dir.path()).unwrap_err();
+    assert!(matches!(err, StateError::NotInitialized), "{err}");
+    assert!(
+        err.to_string().ends_with("run `herdr-parrot init`"),
+        "{err}"
+    );
+    // The hint works.
+    StateStore::open(dir.path())
+        .unwrap()
+        .initialize(false)
+        .unwrap();
+    check_startup(dir.path()).unwrap();
+}
+
+#[test]
+fn startup_with_one_file_missing_says_to_run_init_force() {
     for name in ["signing.key", "tokens.json"] {
         let dir = initialized();
         fs::remove_file(dir.file(name)).unwrap();
         let err = check_startup(dir.path()).unwrap_err();
         assert!(matches!(err, StateError::Missing { .. }), "{err}");
         assert!(err.to_string().contains(name));
-        assert!(err.to_string().contains("run `herdr-parrot init`"));
+        assert!(
+            err.to_string().ends_with("run `herdr-parrot init --force`"),
+            "{err}"
+        );
+        // The hint works.
+        StateStore::open(dir.path())
+            .unwrap()
+            .initialize(true)
+            .unwrap();
+        check_startup(dir.path()).unwrap();
     }
 }
 
@@ -123,7 +149,7 @@ fn startup_refuses_malformed_files_without_echoing_them() {
             "{name} {content:?}: {err}"
         );
         assert!(!err.to_string().contains("beef"));
-        assert!(err.to_string().contains("run `herdr-parrot init`"));
+        assert!(err.to_string().ends_with("run `herdr-parrot init --force`"));
     }
 }
 
@@ -151,6 +177,32 @@ fn startup_refuses_loose_permissions_on_either_file_or_the_folder() {
         );
         assert!(err.to_string().contains("chmod 700"), "{err}");
     }
+}
+
+#[test]
+fn a_folder_stricter_than_0700_passes_startup_but_writes_explain_themselves() {
+    let dir = initialized();
+    let store = StateStore::open(dir.path()).unwrap();
+    chmod(dir.path(), 0o500).unwrap();
+    check_startup(dir.path()).unwrap();
+    let explains = |err: StateError| {
+        let text = err.to_string();
+        assert!(
+            matches!(err, StateError::FolderNotWritable { .. }),
+            "{text}"
+        );
+        assert!(text.contains(&dir.path().display().to_string()), "{text}");
+        assert!(text.contains("needs owner write permission"), "{text}");
+    };
+    explains(store.save_tokens(&TokensFile::default()).unwrap_err());
+    explains(store.revoke_all().unwrap_err());
+    drop(store);
+
+    // Creating the lock file is a write too.
+    let fresh = TempDir::new();
+    chmod(fresh.path(), 0o500).unwrap();
+    let err = StateStore::open(fresh.path()).unwrap_err();
+    assert!(matches!(err, StateError::FolderNotWritable { .. }), "{err}");
 }
 
 #[test]

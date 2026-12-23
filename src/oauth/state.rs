@@ -23,14 +23,17 @@ const CREDENTIALS: &str = "credentials";
 /// Why the state could not be used. Messages name the fix and never the content.
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
-    /// A state file does not exist.
-    #[error("{file} is missing: run `herdr-parrot init`")]
+    /// Neither state file exists.
+    #[error("{SIGNING_KEY} and {TOKENS} are missing: run `herdr-parrot init`")]
+    NotInitialized,
+    /// A state file does not exist. A plain `init` refuses when the other one does.
+    #[error("{file} is missing: run `herdr-parrot init --force`")]
     Missing {
         /// File name.
         file: &'static str,
     },
     /// A state file does not have the expected content.
-    #[error("{file} is malformed: run `herdr-parrot init`")]
+    #[error("{file} is malformed: run `herdr-parrot init --force`")]
     Malformed {
         /// File name.
         file: &'static str,
@@ -44,6 +47,12 @@ pub enum StateError {
         found: u32,
         /// The mode it should have.
         expected: u32,
+    },
+    /// The folder's mode keeps its owner from writing.
+    #[error("cannot write to {}: the folder needs owner write permission, run `chmod 700 {}`", path.display(), path.display())]
+    FolderNotWritable {
+        /// The state folder.
+        path: PathBuf,
     },
     /// The static-token file is still on disk.
     #[error("a static-token `credentials` file is still there: run `herdr-parrot init --force`")]
@@ -112,6 +121,9 @@ pub fn check_startup(dir: &Path) -> Result<(), StateError> {
             });
         }
     }
+    if !exists(dir, SIGNING_KEY) && !exists(dir, TOKENS) {
+        return Err(StateError::NotInitialized);
+    }
     for file in [SIGNING_KEY, TOKENS] {
         match require_private(&dir.join(file), 0o600) {
             Err(StateError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
@@ -123,6 +135,11 @@ pub fn check_startup(dir: &Path) -> Result<(), StateError> {
     load_signing_key(dir)?;
     load_tokens(dir)?;
     Ok(())
+}
+
+/// Whether anything, even a dangling link, is at `dir/file`.
+fn exists(dir: &Path, file: &str) -> bool {
+    fs::symlink_metadata(dir.join(file)).is_ok()
 }
 
 fn require_private(path: &Path, expected: u32) -> Result<(), StateError> {
@@ -198,7 +215,7 @@ impl StateStore {
             .write(true)
             .mode(0o600)
             .open(&path)
-            .map_err(io_error(&path))?;
+            .map_err(write_error(dir, &path))?;
         match lock.try_lock() {
             Ok(()) => Ok(Self {
                 dir: dir.to_owned(),
@@ -224,7 +241,7 @@ impl StateStore {
     pub fn initialize(&self, force: bool) -> Result<(), StateError> {
         if !force {
             for file in [SIGNING_KEY, TOKENS] {
-                if fs::symlink_metadata(self.dir.join(file)).is_ok() {
+                if exists(&self.dir, file) {
                     return Err(StateError::AlreadyInitialized { file });
                 }
             }
@@ -234,7 +251,7 @@ impl StateStore {
             let path = self.dir.join(CREDENTIALS);
             match fs::remove_file(&path) {
                 Err(source) if source.kind() != io::ErrorKind::NotFound => {
-                    return Err(StateError::Io { path, source });
+                    return Err(write_error(&self.dir, &path)(source));
                 }
                 _ => {}
             }
@@ -298,7 +315,7 @@ fn write_atomic(dir: &Path, name: &str, content: &[u8]) -> Result<(), StateError
         .create_new(true)
         .mode(0o600)
         .open(&temporary)
-        .map_err(io_error(&temporary))?;
+        .map_err(write_error(dir, &temporary))?;
     let result = file
         .write_all(content)
         .and_then(|()| file.sync_all())
@@ -319,6 +336,25 @@ fn write_atomic(dir: &Path, name: &str, content: &[u8]) -> Result<(), StateError
 fn io_error(path: &Path) -> impl FnOnce(io::Error) -> StateError {
     let path = path.to_owned();
     move |source| StateError::Io { path, source }
+}
+
+/// Like [`io_error`], but recognizes a folder too strict to write in: startup
+/// accepts one, and "permission denied" on a temporary file would not say why.
+fn write_error(dir: &Path, path: &Path) -> impl FnOnce(io::Error) -> StateError {
+    move |source| {
+        let read_only = source.kind() == io::ErrorKind::PermissionDenied
+            && fs::metadata(dir).is_ok_and(|folder| folder.permissions().mode() & 0o200 == 0);
+        if read_only {
+            StateError::FolderNotWritable {
+                path: dir.to_owned(),
+            }
+        } else {
+            StateError::Io {
+                path: path.to_owned(),
+                source,
+            }
+        }
+    }
 }
 
 fn read_error(dir: &Path, file: &'static str) -> impl FnOnce(io::Error) -> StateError {
