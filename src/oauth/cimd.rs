@@ -20,8 +20,12 @@ use reqwest::{
     redirect::Policy,
 };
 use serde::Deserialize;
+use tokio::{sync::Semaphore, time::timeout};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
+/// Fetches running at once. Each new path on an allowed host causes a fetch, so
+/// without a cap a stranger could use up the laptop's sockets.
+const MAX_FETCHES: usize = 4;
 const MAX_BODY: usize = 64 * 1024;
 const DEFAULT_TTL: Duration = Duration::from_hours(1);
 const MAX_TTL: Duration = Duration::from_hours(24);
@@ -40,7 +44,8 @@ pub struct ClientDocument {
 /// Why a client was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CimdError {
-    /// Not an https URL with a path, in normal form, without userinfo or fragment.
+    /// Not an https URL with a path, in normal form, without userinfo, port or
+    /// fragment.
     #[error("client_id is not a usable https URL")]
     InvalidUrl,
     /// Outside the allowlist.
@@ -49,6 +54,9 @@ pub enum CimdError {
     /// No public address, no connection, or no complete answer in time.
     #[error("client document unreachable")]
     Unreachable,
+    /// Too many other documents are being fetched.
+    #[error("too many client documents being fetched")]
+    Busy,
     /// Anything but `200`, redirects included.
     #[error("client document answered with an unexpected status")]
     UnexpectedStatus,
@@ -68,6 +76,7 @@ pub struct ClientDocuments {
     http: Client,
     allowed_hosts: Vec<String>,
     cache: Mutex<HashMap<String, Cached>>,
+    fetches: Semaphore,
     /// Only for tests: a stub cannot present a certificate for the host.
     plaintext: bool,
 }
@@ -91,12 +100,7 @@ impl ClientDocuments {
             .https_only(true)
             .dns_resolver(PublicResolver { lookup })
             .build()?;
-        Ok(Self {
-            http,
-            allowed_hosts,
-            cache: Mutex::default(),
-            plaintext: false,
-        })
+        Ok(Self::with_client(http, allowed_hosts, false))
     }
 
     /// Fetches every document over plain HTTP from the stub at `address`,
@@ -114,12 +118,17 @@ impl ClientDocuments {
         let http = hosts
             .fold(base_client(), |client, host| client.resolve(host, address))
             .build()?;
-        Ok(Self {
+        Ok(Self::with_client(http, allowed_hosts, true))
+    }
+
+    fn with_client(http: Client, allowed_hosts: Vec<String>, plaintext: bool) -> Self {
+        Self {
             http,
             allowed_hosts,
             cache: Mutex::default(),
-            plaintext: true,
-        })
+            fetches: Semaphore::new(MAX_FETCHES),
+            plaintext,
+        }
     }
 
     /// The document of `client_id`, from the cache or the network.
@@ -136,8 +145,16 @@ impl ClientDocuments {
         now: Instant,
     ) -> Result<Arc<ClientDocument>, CimdError> {
         let url = self.validate(client_id)?;
-        if let Some(cached) = self.cache().get(client_id).filter(|c| c.expires_at > now) {
-            return Ok(Arc::clone(&cached.document));
+        if let Some(document) = self.cached(client_id, now) {
+            return Ok(document);
+        }
+        // Waiting is bounded too, or a flood would leave requests piling up.
+        let Ok(Ok(_permit)) = timeout(FETCH_TIMEOUT, self.fetches.acquire()).await else {
+            return Err(CimdError::Busy);
+        };
+        // Another request may have fetched the same document meanwhile.
+        if let Some(document) = self.cached(client_id, now) {
+            return Ok(document);
         }
         let host = url.host_str().unwrap_or_default().to_owned();
         let fetched = self.fetch(url, client_id).await;
@@ -159,6 +176,12 @@ impl ClientDocuments {
         Ok(document)
     }
 
+    fn cached(&self, client_id: &str, now: Instant) -> Option<Arc<ClientDocument>> {
+        let cache = self.cache();
+        let cached = cache.get(client_id).filter(|c| c.expires_at > now)?;
+        Some(Arc::clone(&cached.document))
+    }
+
     fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, Cached>> {
         // Entries are inserted whole, so a panic elsewhere cannot corrupt them.
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
@@ -173,7 +196,10 @@ impl ClientDocuments {
             && url.path() != "/"
             && url.username().is_empty()
             && url.password().is_none()
-            && url.fragment().is_none();
+            && url.fragment().is_none()
+            // Only a test stub has a port of its own. Any other port would let
+            // the caller probe the host's ports from here.
+            && (self.plaintext || url.port().is_none());
         if !usable {
             return Err(CimdError::InvalidUrl);
         }
@@ -380,13 +406,16 @@ mod tests {
             tokio::spawn(async move {
                 while let Ok((mut stream, _)) = listener.accept().await {
                     counter.fetch_add(1, Ordering::SeqCst);
-                    let mut request = [0; 4096];
-                    let _ = stream.read(&mut request).await;
-                    let _ = stream.write_all(answer.as_bytes()).await;
-                    if answer.is_empty() {
-                        // Keep the connection open without ever answering.
-                        std::future::pending::<()>().await;
-                    }
+                    let answer = answer.clone();
+                    tokio::spawn(async move {
+                        let mut request = [0; 4096];
+                        let _ = stream.read(&mut request).await;
+                        let _ = stream.write_all(answer.as_bytes()).await;
+                        if answer.is_empty() {
+                            // Keep the connection open without ever answering.
+                            std::future::pending::<()>().await;
+                        }
+                    });
                 }
             });
             Self {
@@ -544,6 +573,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_few_fetches_run_at_once() {
+        let stub = Stub::start(|_| String::new()).await;
+        let documents = Arc::new(stub.documents());
+        let mut requests = tokio::task::JoinSet::new();
+        for n in 0..20 {
+            let documents = Arc::clone(&documents);
+            let client_id = format!("{}/{n}", stub.client_id());
+            requests.spawn(async move { documents.get(&client_id).await });
+        }
+        tokio::time::sleep(FETCH_TIMEOUT / 2).await;
+        assert_eq!(stub.connections(), MAX_FETCHES);
+        // Nobody queues for longer than one fetch may take, plus their own.
+        let results = tokio::time::timeout(FETCH_TIMEOUT * 3, requests.join_all());
+        let results = results.await.unwrap();
+        let busy = results.iter().filter(|r| **r == Err(CimdError::Busy));
+        assert!(busy.count() >= 20 - 2 * MAX_FETCHES);
+    }
+
+    #[tokio::test]
+    async fn requests_waiting_for_the_same_document_share_one_fetch() {
+        let stub = Stub::start(|port| json("", &document(&client_id(port)))).await;
+        let documents = Arc::new(stub.documents());
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..40 {
+            let documents = Arc::clone(&documents);
+            let client_id = stub.client_id();
+            requests.spawn(async move { documents.get(&client_id).await.is_ok() });
+        }
+        assert!(requests.join_all().await.into_iter().all(|ok| ok));
+        assert!(stub.connections() <= MAX_FETCHES, "{}", stub.connections());
+    }
+
+    #[tokio::test]
     async fn failures_are_not_cached() {
         let stub = Stub::start(|_| http("500 Oops", "", "")).await;
         let documents = stub.documents();
@@ -594,6 +656,8 @@ mod tests {
             "https://user:pw@claude.ai/client",
             "https://claude.ai/client#fragment",
             "https://claude.ai/a/../client",
+            "https://claude.ai:25/client",
+            "https://claude.ai:8443/client",
             "https://CLAUDE.ai/client",
             " https://claude.ai/client",
             "claude",
@@ -626,7 +690,16 @@ mod tests {
                 counter.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move { Ok(vec![address]) })
             });
-            let documents = ClientDocuments::with_lookup(hosts(), lookup).unwrap();
+            // The stub is on a port of its own, which only plain HTTP allows.
+            // There, a connection would even yield a valid document.
+            let resolver = PublicResolver {
+                lookup: Arc::clone(&lookup),
+            };
+            let http = base_client().dns_resolver(resolver).build().unwrap();
+            let documents = ClientDocuments {
+                http,
+                ..stub.documents()
+            };
             let started = Instant::now();
             assert_eq!(
                 documents.get(&stub.client_id()).await,
@@ -636,6 +709,12 @@ mod tests {
             assert!(started.elapsed() < FETCH_TIMEOUT / 2, "{address}");
             assert_eq!(lookups.load(Ordering::SeqCst), 1);
             assert_eq!(stub.connections(), 0, "{address}");
+
+            // Production asks the same resolver.
+            let documents = ClientDocuments::with_lookup(hosts(), lookup).unwrap();
+            let result = documents.get("https://claude.ai/client").await;
+            assert_eq!(result, Err(CimdError::Unreachable));
+            assert_eq!(lookups.load(Ordering::SeqCst), 2);
         }
     }
 
