@@ -125,3 +125,19 @@ fn the_limiter_remembers_a_bounded_number_of_addresses() {
     // Addresses whose attempts have all left the window make room again.
     assert!(limiter.allow(address(MAX_ADDRESSES), start + 11 * MINUTE));
 }
+
+#[test]
+fn an_ipv6_network_counts_as_one_address() {
+    let limiter = RateLimiter::new(5);
+    let now = Instant::now();
+    let allow = |address: &str| limiter.allow(address.parse().unwrap(), now);
+    for n in 0..5 {
+        assert!(allow(&format!("2001:db8:1:2:{n}::{n}")));
+    }
+    assert!(!allow("2001:db8:1:2:ffff:ffff:ffff:ffff"));
+    assert!(allow("2001:db8:1:3::1"));
+    // IPv4 addresses written as IPv6 stay apart from each other.
+    for n in 0..6 {
+        assert!(allow(&format!("::ffff:203.0.113.{n}")));
+    }
+}

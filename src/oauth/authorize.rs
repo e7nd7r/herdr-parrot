@@ -5,7 +5,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     fmt::Write as _,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{Mutex as StdMutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -337,6 +337,7 @@ impl RateLimiter {
     /// Records a request, unless the address has used up its allowance. While
     /// the limiter is full, addresses it does not know are refused.
     pub fn allow(&self, address: IpAddr, now: Instant) -> bool {
+        let address = network(address);
         // Every update leaves the map consistent, so a panic elsewhere is harmless.
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         let recent = |time: &Instant| now.duration_since(*time) < WINDOW;
@@ -359,6 +360,15 @@ impl RateLimiter {
             times.push(now);
         }
         allowed
+    }
+}
+
+/// What counts as one client: an IPv4 address, or an IPv6 /64, the smallest
+/// block a subscriber gets and can pick any number of addresses from.
+fn network(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64).into(),
+        v4 @ IpAddr::V4(_) => v4,
     }
 }
 
