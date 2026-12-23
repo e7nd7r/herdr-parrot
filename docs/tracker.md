@@ -27,11 +27,13 @@ Status values: `open` · `in-design` · `designed` · `in-progress` · `done` ·
 
 | Task | Status |
 |------|--------|
-| T1: Herdr client | in-progress |
-| T2: Configuration and token | in-progress |
-| T3: HTTP and authentication | in-progress |
-| T4: MCP handler and status tool | in-progress |
-| T5: Deployment guide and walking-skeleton demo | in-progress |
+| T1: Herdr client | done |
+| T2: Configuration and token | done |
+| T3: HTTP and authentication | done |
+| T4: MCP handler and status tool | done |
+| T5: Deployment guide and walking-skeleton demo | done |
+| Manual check 3: no answer from Parrot over plain HTTP or on the laptop's own address (port 80 on the public host gets a 302 to `https` from the Funnel edge; port 8787 on the LAN and Tailscale addresses refuses connections) | done |
+| Manual check 5: `rotate-token` plus reconnecting both clients in under 5 minutes; the old token is refused at once | done |
 
 ## EPIC001-F8 tasks
 
