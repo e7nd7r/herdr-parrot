@@ -14,6 +14,7 @@ changelog:
   - 2026-12-22: US-08 OAuth sign-in (DES-002) and US-09 Neovim discovery (DES-003) added after DES-001 review round 1
   - 2026-12-23: US-08 AC-1 covers sign-in with only the URL (CIMD) and Claude Code; US-05 and NFR-01 traced to DES-002 as well
   - 2026-12-23: In design: DES-001, DES-002 and DES-003 approved; US-01..US-04, US-06, US-07 and NFR-03 still open
+  - 2026-12-23: US-09 traced to EPIC001-F9 tasks T1 to T3; a relative `--listen` path followed by `:cd` is a known limitation (DES-003)
 ---
 
 # PRD-001: Voice control for Herdr agents
@@ -248,7 +249,7 @@ _None stated yet._
 | US-06 | — (open) | — | — | — |
 | US-07 | — (open) | — | — | — |
 | US-08 | DES-002 | EPIC001-F8 | — | — |
-| US-09 | DES-003 | EPIC001-F9 | — | — |
+| US-09 | DES-003 | EPIC001-F9 (T1, T2, T3) | — | — |
 | NFR-01 | DES-001, DES-002 | EPIC001-F1, EPIC001-F8 | — | — |
 | NFR-02 | DES-001 | EPIC001-F1 | — | — |
 | NFR-03 | — (open) | — | — | — |
