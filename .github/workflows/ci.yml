@@ -18,10 +18,12 @@ jobs:
   check:
     # GitHub-hosted only: this repository is public, so pull requests from
     # forks must never run on a self-hosted machine.
+    # A one-entry matrix keeps the check name `check (ubuntu-latest)` stable
+    # for branch protection when more runners are added back.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

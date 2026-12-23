@@ -34,3 +34,7 @@ Filled in when DES-002 is approved.
 ## EPIC001-F9 tasks
 
 Filled in when DES-003 is approved.
+
+| Task | Status |
+|------|--------|
+| Restore macOS CI (`macos-latest` in the CI matrix) so CI builds, lints and tests `herdr-parrot-macos` | open |

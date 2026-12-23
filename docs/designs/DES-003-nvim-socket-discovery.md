@@ -16,7 +16,7 @@ related_adrs: []
 related_designs: [DES-001]
 supersedes: []
 changelog:
-  - 2026-12-22 (v1): Initial draft, split out of DES-001 after review round 1; revised in review round 2
+  - 2026-12-22 (v1): Initial draft, split out of DES-001 after review round 1; revised in review round 2; macOS CI deferred (wrapper crate checked locally on macOS)
 ---
 
 # DES-003: Neovim socket discovery — find the RPC socket of the Neovim in a pane
@@ -285,8 +285,12 @@ result is dropped).
   fails to compile on every platform; no grep is needed.
 - The main crate depends on `herdr-parrot-macos` only under
   `[target.'cfg(target_os = "macos")'.dependencies]`.
-- Only the macOS CI job compiles the wrapper crate, so it stays a required
-  check.
+- CI runs on `ubuntu-latest` only for now, so CI never compiles the wrapper
+  crate. Until macOS CI is restored, the wrapper crate is built, linted and
+  tested locally on the owner's Mac (`cargo fmt --all --check`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test`) before any F9 PR
+  merges, and the PR description says so. Restoring macOS CI is a follow-up
+  task in the tracker.
 
 ---
 
@@ -352,8 +356,10 @@ tests/
   - [ ] The call returns within its end-to-end budget even when the walk is
     slow or a candidate socket never answers, returning the best accepted
     candidate if there is one.
-  - [ ] CI on Linux and macOS builds, lints and tests both crates; the main
-    crate compiles with `forbid(unsafe_code)`.
+  - [ ] CI on Linux builds, lints and tests the main crate, and the wrapper
+    crate passes fmt, clippy `-D warnings` and tests locally on macOS (stated
+    in the PR description) until macOS CI is restored; the main crate
+    compiles with `forbid(unsafe_code)`.
 
 ### Tasks
 

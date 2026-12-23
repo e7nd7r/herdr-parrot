@@ -621,7 +621,7 @@ docs/
 | How are settings loaded? | `figment`: defaults, `config.toml`, `HERDR_PARROT_*` env vars, last wins | One typed struct, overridable per run without editing the file. |
 | Do secrets go through figment? | No: `credentials` is read on its own | A secret can then never leak through an env var or a settings dump. |
 | Can `RUST_LOG` expose bodies? | No: the `RUST_LOG` filter AND a fixed `Targets` cap (HTTP and MCP crates at `warn`) | Appended directives lose to more specific ones; a second filter cannot be overridden. |
-| Where does CI run? | GitHub-hosted `ubuntu-latest` and `macos-latest` | The dev machine is macOS and later features add macOS-only code; fork PRs on a public repo must not run on a personal machine. |
+| Where does CI run? | GitHub-hosted `ubuntu-latest` only, for now; macOS CI is deferred because GitHub's hosted macOS runners are not picking up jobs (capacity) | Fork PRs on a public repo must not run on a personal machine. Restoring macOS CI is a follow-up task under EPIC001-F9, the first feature with macOS-only code. |
 | How do errors reach the user? | One spoken sentence per error type | Replies are spoken; details stay in the log. |
 | Which Herdr errors exist? | One `HerdrError` (thiserror): `NotRunning`, `Io`, `Timeout`, `Malformed`, `Remote`, plus `UnsupportedProtocol` from `parrot_status` | `Io` keeps permission and reset errors from being misreported as "not running". |
 | Tool error or protocol error? | Tool result with `isError: true` via `From`; JSON-RPC errors only for invalid requests | The assistant can read and speak a tool error; a protocol error looks like a broken server. |
