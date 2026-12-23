@@ -1,7 +1,7 @@
 ---
 title: "ADR-004: Authenticate clients with a built-in OAuth server approved by a one-time code"
 date: 2026-12-22
-status: proposed          # proposed while its PR is open; accepted at merge, then never changed
+status: accepted          # accepted at merge, then never changed
 design: DES-002           # the design that made this decision
 supersedes: [ADR-001]     # earlier ADRs this one replaces
 ---

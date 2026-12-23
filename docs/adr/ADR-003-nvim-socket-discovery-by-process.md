@@ -1,7 +1,7 @@
 ---
 title: "ADR-003: Discover a pane's Neovim socket by asking the process, not by convention"
 date: 2026-12-22
-status: proposed          # proposed while its PR is open; accepted at merge, then never changed
+status: accepted          # accepted at merge, then never changed
 design: DES-003           # the design that made this decision
 supersedes: []            # earlier ADRs this one replaces
 ---

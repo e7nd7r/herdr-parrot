@@ -1,7 +1,7 @@
 ---
 title: "ADR-001: Authenticate clients with a static bearer token, not OAuth"
 date: 2026-12-14
-status: proposed          # proposed while its PR is open; accepted at merge, then never changed
+status: superseded        # by ADR-004; the static token stays in force for the first implementation iteration
 superseded_by: ADR-004    # OAuth replaces the static token in the second implementation iteration
 design: DES-001           # the design that made this decision
 supersedes: []            # earlier ADRs this one replaces

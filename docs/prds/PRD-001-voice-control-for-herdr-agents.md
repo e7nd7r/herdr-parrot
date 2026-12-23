@@ -1,7 +1,7 @@
 ---
 title: "PRD-001: Voice control for Herdr agents"
 date: 2026-12-13
-status: draft            # draft -> agreed -> in-design -> committed -> accepted
+status: in-design        # draft -> agreed -> in-design -> committed -> accepted
 servedBy: EPIC-001       # tracked in docs/tracker.md
 designs: [DES-001, DES-002, DES-003]  # DES-XXX per design session, appended by /dev-design
 changelog:
@@ -13,6 +13,7 @@ changelog:
   - 2026-12-13: Stdio port criterion dropped from NFR-01 (transport is a design decision); served by EPIC-001, DES-001 started
   - 2026-12-22: US-08 OAuth sign-in (DES-002) and US-09 Neovim discovery (DES-003) added after DES-001 review round 1
   - 2026-12-23: US-08 AC-1 covers sign-in with only the URL (CIMD) and Claude Code; US-05 and NFR-01 traced to DES-002 as well
+  - 2026-12-23: In design: DES-001, DES-002 and DES-003 approved; US-01..US-04, US-06, US-07 and NFR-03 still open
 ---
 
 # PRD-001: Voice control for Herdr agents

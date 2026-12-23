@@ -1,7 +1,7 @@
 ---
 title: "DES-002: OAuth — sign in Claude clients with a one-time code"
 date: 2026-12-22
-status: draft             # draft -> approved -> implemented (then never edited)
+status: approved          # draft -> approved -> implemented (then never edited)
 iteration: 1              # bumped on each re-approval before implementation
 author: Esteban Dorador
 tags: [design, herdr-parrot, auth, oauth, security]
@@ -16,7 +16,7 @@ related_adrs: [ADR-001, ADR-002]
 related_designs: [DES-001]
 supersedes: []
 changelog:
-  - 2026-12-22 (v1): Initial draft from review round 1 of DES-001; revised in review round 2 (CIMD instead of a pre-registered client, loopback redirects, public_url, single writer, refresh families)
+  - 2026-12-22 (v1): Initial draft from review round 1 of DES-001; revised in review round 2 (CIMD instead of a pre-registered client, loopback redirects, public_url, single writer, refresh families); final pass (Claude Code's CIMD confirmed, redirect host and loopback warning on the consent page)
 ---
 
 # DES-002: OAuth — sign in Claude clients with a one-time code
@@ -68,10 +68,21 @@ signed, and refresh tokens are hashed and rotate in families.
   `"none"` in `token_endpoint_auth_methods_supported` (Claude's CIMD client is
   a public client), and otherwise falls back to DCR. Manually entered OAuth
   client credentials need Anthropic's approval, so pre-registration is out.
-- Callbacks: hosted Claude apps redirect to
-  `https://claude.ai/api/mcp/auth_callback`; Claude Code uses a loopback
-  redirect, `http://localhost:<port>/callback`, on a port that varies unless
-  fixed with `--callback-port`.
+- Client documents and callbacks ([Callback URLs](https://claude.com/docs/connectors/building/authentication#callback-urls)):
+  - Hosted Claude apps use the CIMD
+    `https://claude.ai/oauth/mcp-oauth-client-metadata` and redirect to
+    `https://claude.ai/api/mcp/auth_callback`.
+  - Claude Code uses its own CIMD,
+    `https://claude.ai/oauth/claude-code-client-metadata`, which declares the
+    loopback redirects `http://localhost/callback` and
+    `http://127.0.0.1/callback`; the actual port varies (unless fixed with
+    `--callback-port`) and the server ignores it when matching.
+  - Both documents are on `claude.ai`, so the `oauth_client_hosts` default
+    covers them.
+  - Claude Code falls back to DCR only if either CIMD metadata value
+    (`client_id_metadata_document_supported`, `"none"` in
+    `token_endpoint_auth_methods_supported`) is missing; Parrot advertises
+    both.
 - rmcp's `simple_auth_streamhttp` example only checks a token; the OAuth
   routes are ours to build on axum.
 - DES-001 provides `credentials` (0600, atomic writes), the host guard,
@@ -256,6 +267,11 @@ The authorization code stays bound to the exact `redirect_uri` sent to
 - A valid request shows a page naming who asks and for what: "‹client_name›
   (‹client_id host›) wants access to herdr-parrot at ‹public_url›", and a field
   for the code from `herdr-parrot auth code`. It never approves on its own.
+- The page shows the `redirect_uri`'s host prominently ("the sign-in result
+  goes to ‹host›"). When the redirect is loopback it adds a warning that the
+  result goes to a program on this computer, and that any local process can
+  listen on that port, so approve only if you just started the sign-in from
+  Claude Code.
   The page is sent with `Content-Security-Policy: frame-ancestors 'none'`,
   `X-Frame-Options: DENY` and `Cache-Control: no-store`.
 - `POST` carries every parameter again plus `code`, and **re-validates all of
@@ -438,7 +454,8 @@ tests/
   redirect), `plain` or malformed challenges, `unsupported_response_type`, a
   wrong, expired, reused and sixth code, 20 parallel wrong guesses (at most 5
   checked), the per-IP `429`, a `POST` whose parameters differ from the `GET`
-  (re-validated), the page headers, and a success redirect with `state` and
+  (re-validated), the page headers, the redirect host on the page and the
+  loopback warning, and a success redirect with `state` and
   `iss`.
 
 #### T4: `/token`, refresh families, revocation and migration
@@ -476,9 +493,7 @@ tests/
 
 ## Open Questions
 
-- Whether Claude Code's OAuth client uses CIMD. If it falls back to DCR,
-  which Parrot does not offer, Claude Code cannot sign in after F8. Check
-  before approval; the acceptance item above depends on it.
+None. Claude Code's use of CIMD is confirmed (Problem Analysis).
 
 ---
 

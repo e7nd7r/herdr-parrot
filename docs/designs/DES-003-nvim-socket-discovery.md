@@ -1,7 +1,7 @@
 ---
 title: "DES-003: Neovim socket discovery — find the RPC socket of the Neovim in a pane"
 date: 2026-12-22
-status: draft             # draft -> approved -> implemented (then never edited)
+status: approved          # draft -> approved -> implemented (then never edited)
 iteration: 1              # bumped on each re-approval before implementation
 author: Esteban Dorador
 tags: [design, herdr-parrot, neovim, process-inspection]

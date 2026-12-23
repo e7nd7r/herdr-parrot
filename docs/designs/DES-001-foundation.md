@@ -1,7 +1,7 @@
 ---
 title: "DES-001: Foundation — an authenticated remote MCP endpoint in front of Herdr"
 date: 2026-12-14
-status: draft             # draft -> approved -> implemented (then never edited)
+status: approved          # draft -> approved -> implemented (then never edited)
 iteration: 1              # bumped on each re-approval before implementation
 author: Esteban Dorador
 tags: [design, herdr-parrot, foundation, mcp, auth, http]
