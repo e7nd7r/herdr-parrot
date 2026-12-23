@@ -1,14 +1,14 @@
 ---
-title: "DES-002: OAuth — sign in the Claude app's connector with a one-time code"
+title: "DES-002: OAuth — sign in Claude clients with a one-time code"
 date: 2026-12-22
 status: draft             # draft -> approved -> implemented (then never edited)
 iteration: 1              # bumped on each re-approval before implementation
 author: Esteban Dorador
 tags: [design, herdr-parrot, auth, oauth, security]
 priority: high
-trackId: docs/tracker.md#epic-001-voice-control-for-herdr-agents
+trackId: docs/tracker.md#epic001-f8-tasks
 prd: PRD-001
-serves: [US-08, NFR-01]
+serves: [US-08, US-05, NFR-01]  # US-05 AC-1 and AC-2 under OAuth; NFR-01 AC-1, AC-3, AC-4
 feature: EPIC001-F8
 cards: []                 # tracked in docs/tracker.md
 adrs: [ADR-004]
@@ -16,37 +16,37 @@ related_adrs: [ADR-001, ADR-002]
 related_designs: [DES-001]
 supersedes: []
 changelog:
-  - 2026-12-22 (v1): Initial draft, from review round 1 of DES-001
+  - 2026-12-22 (v1): Initial draft from review round 1 of DES-001; revised in review round 2 (CIMD instead of a pre-registered client, loopback redirects, public_url, single writer, refresh families)
 ---
 
-# DES-002: OAuth — sign in the Claude app's connector with a one-time code
+# DES-002: OAuth — sign in Claude clients with a one-time code
 
 ## Overview
 
-DES-001 guards `/mcp` with one static bearer token. claude.ai connectors may
-not send static headers, and a `401` can push Claude Code into OAuth discovery
-anyway. This design builds a minimal OAuth 2.1 authorization server into
-Parrot, on top of the foundation, and replaces the static token: one
-pre-registered client, sign-in approved with a one-time code printed in the
-laptop's terminal, short-lived signed access tokens and hashed, rotating
-refresh tokens. It removes `rotate-token`; `herdr-parrot auth revoke` logs
-everyone out.
+DES-001 guards `/mcp` with one static bearer token. Claude Code can send it,
+but claude.ai connectors may not offer a header field (ADR-001). This design,
+the second implementation iteration, builds a minimal OAuth 2.1 authorization
+server into Parrot and removes the static token: clients identify themselves
+with a Client ID Metadata Document (CIMD), sign-in is approved with a one-time
+code printed in the laptop's terminal, access tokens are short-lived and
+signed, and refresh tokens are hashed and rotate in families.
+`herdr-parrot auth revoke` logs everyone out.
 
 ## Goals
 
-1. The Claude app's custom connector signs in through standard MCP OAuth
-   discovery, with no static header (US-08 AC-1).
+1. The Claude app's custom connector and Claude Code sign in through standard
+   MCP OAuth discovery, with no static header and no pre-registration (US-08
+   AC-1, US-05 AC-1 and AC-2).
 2. Sign-in is never approved without a one-time code from the laptop's
-   terminal, valid once and for about 5 minutes (US-08 AC-2).
-3. No usable secret is stored in plain form except the signing key and what
-   `credentials` must hold to verify; access tokens are not stored at all
-   (NFR-01 AC-3).
-4. `auth revoke` cuts off every client at once (US-08 AC-3, NFR-01 AC-4).
+   terminal, valid once and for 5 minutes (US-08 AC-2).
+3. Nothing usable is stored in plain form except the signing key; access
+   tokens are not stored at all (NFR-01 AC-3).
+4. `auth revoke` cuts off every client at once, and a stolen refresh token is
+   detected on reuse (US-08 AC-3, NFR-01 AC-4).
 
 ## Non-Goals
 
-- Dynamic Client Registration and Client ID Metadata Documents: one
-  pre-registered client only.
+- Pre-registered clients and Dynamic Client Registration.
 - More than one user, user accounts, passwords, consent screens.
 - An external identity provider.
 - Scopes beyond all-or-nothing access to `/mcp`.
@@ -58,18 +58,24 @@ everyone out.
 - The MCP specification (2026-07-28) requires a protected server to publish
   OAuth Protected Resource Metadata (RFC 9728), to answer `401` for missing,
   invalid or expired tokens, and to accept only tokens issued for itself
-  (RFC 8707 audience). Clients send `resource` on authorization and token
-  requests, use PKCE, and choose a registration method: pre-registration,
-  Client ID Metadata Documents, or the now-deprecated Dynamic Client
-  Registration.
-- claude.ai connectors accept a pre-registered OAuth client ID and secret in
-  the connector's advanced settings and redirect to
-  `https://claude.ai/api/mcp/auth_callback` or
-  `https://claude.com/api/mcp/auth_callback`.
-- rmcp's `simple_auth_streamhttp` example only checks a token. The OAuth
+  (RFC 8707 audience). Clients send `resource`, use PKCE, and register by
+  pre-registration, Client ID Metadata Documents, or the now-deprecated
+  Dynamic Client Registration.
+- [Claude's connector docs](https://claude.com/docs/connectors/building/authentication)
+  (checked 2026-12-23): "OAuth 2.0 with Client ID Metadata Document" is
+  supported by default. Claude selects CIMD only when the authorization server
+  metadata advertises both `"client_id_metadata_document_supported": true` and
+  `"none"` in `token_endpoint_auth_methods_supported` (Claude's CIMD client is
+  a public client), and otherwise falls back to DCR. Manually entered OAuth
+  client credentials need Anthropic's approval, so pre-registration is out.
+- Callbacks: hosted Claude apps redirect to
+  `https://claude.ai/api/mcp/auth_callback`; Claude Code uses a loopback
+  redirect, `http://localhost:<port>/callback`, on a port that varies unless
+  fixed with `--callback-port`.
+- rmcp's `simple_auth_streamhttp` example only checks a token; the OAuth
   routes are ours to build on axum.
-- DES-001 already provides the `credentials` file (0600, atomic writes), the
-  per-request read of it, and the `allowed_hosts` list.
+- DES-001 provides `credentials` (0600, atomic writes), the host guard,
+  `public_url` and `tokio::fs` reads.
 
 ---
 
@@ -81,12 +87,14 @@ everyone out.
 ### External identity provider (Auth0, WorkOS…)
 > **DISCARDED**: an outside dependency and account for one user. → ADR-004
 
-### Dynamic Client Registration or Client ID Metadata Documents
-> **DISCARDED for now**: DCR is deprecated by the current MCP specification;
-> CIMD needs an outbound HTTPS fetch with SSRF care. One pre-registered client
-> covers the Claude app.
+### Pre-registered client (ID and secret)
+> **DISCARDED**: manually entered credentials on claude.ai connectors need
+> Anthropic's approval.
 
-### Built-in authorization server, pre-registered client, one-time code (CHOSEN)
+### Dynamic Client Registration
+> **DISCARDED**: deprecated by the current MCP specification.
+
+### Built-in authorization server, CIMD clients, one-time code (CHOSEN)
 → ADR-004
 
 ---
@@ -94,163 +102,260 @@ everyone out.
 ## Chosen Approach
 
 ```
- Claude app connector                      herdr-parrot serve
- ────────────────────                      ──────────────────
- POST /mcp (no token) ───────────────────▶ 401 WWW-Authenticate: Bearer resource_metadata="…"
+ Claude client                                    herdr-parrot serve (public_url)
+ ─────────────                                    ──────────────────
+ POST /mcp (no token) ──────────────────────────▶ 401 WWW-Authenticate: Bearer resource_metadata="<public_url>/.well-known/oauth-protected-resource/mcp"
  GET /.well-known/oauth-protected-resource/mcp ─▶ resource, authorization_servers
- GET /.well-known/oauth-authorization-server ───▶ endpoints, S256, no registration
- browser: GET /authorize?client_id&redirect_uri&state&code_challenge&resource
-                                           ◀── page: "enter the code from `herdr-parrot auth code`"
-          (user, on the laptop: herdr-parrot auth code → prints 8 characters)
- browser: POST /authorize  code=…          ──▶ checks the one-time code → 302 redirect_uri?code&state
- POST /token grant=authorization_code + PKCE verifier + client secret
-                                           ◀── access token (HMAC, 1 h) + refresh token (30 d)
- POST /mcp Authorization: Bearer <access>  ──▶ verified by signature, expiry, audience
- POST /token grant=refresh_token           ◀── new access token + new refresh token (old one dies)
+ GET /.well-known/oauth-authorization-server ───▶ endpoints, S256, CIMD supported, auth method "none"
+ browser: GET /authorize?client_id=<https URL>&redirect_uri&state&code_challenge&resource
+                     Parrot fetches client_id (CIMD), checks redirect_uri against its redirect_uris
+                                                  ◀── page: "<client> wants access to herdr-parrot at <public_url>"
+          (user, on the laptop: herdr-parrot auth code → asks serve → prints 8 characters)
+ browser: POST /authorize (all params again + code) ─▶ re-validated, code checked → 302 redirect_uri?code&state&iss
+ POST /token grant=authorization_code + code_verifier ◀── access token (HMAC, 1 h) + refresh token (30 d)
+ POST /mcp Authorization: Bearer <access> ──────▶ signature, iss, aud, expiry
+ POST /token grant=refresh_token ◀── new pair; the old refresh token is marked rotated
 ```
 
-Trade-offs accepted: Parrot now holds an authorization server; a leaked
-refresh token works until it is used by someone else, expires, or `auth
-revoke` runs.
+Trade-offs accepted: Parrot holds an authorization server and makes outbound
+HTTPS requests to fetch client metadata; a lost `/token` response forces a new
+sign-in at the laptop (no grace window).
 
 ---
 
 ## Components
 
 ### `oauth` (module)
-The authorization server: the two metadata documents, `/authorize` (page and
-code check), `/token` (both grants), and access-token signing and checking.
+The authorization server: the two metadata documents, the CIMD fetcher,
+`/authorize` (page and code check), `/token` (both grants), access-token
+signing and checking, and the in-memory sign-in state.
 
 ### `auth` (changed)
-The `/mcp` middleware from DES-001 now verifies access tokens instead of
-comparing a static token. A missing, malformed, expired, wrongly signed or
-wrong-audience token gets `401` with `WWW-Authenticate: Bearer
-resource_metadata="https://<host>/.well-known/oauth-protected-resource/mcp"`.
-It still re-reads `credentials` on each request, so a rotated signing key
-takes effect at once, and an empty or unreadable `credentials` still rejects
-every request.
+The `/mcp` middleware now verifies access tokens instead of comparing a static
+token. A missing, malformed, oversized, expired, wrongly signed, wrong-issuer
+or wrong-audience token gets `401` with
+`WWW-Authenticate: Bearer resource_metadata="<public_url>/.well-known/oauth-protected-resource/mcp"`.
+It reads the signing key from `credentials` on each request with `tokio::fs`,
+so a rotated key takes effect at once; an empty or unreadable `credentials`
+rejects every request.
+
+### `control` (new)
+A local-only Unix socket, `~/.config/herdr-parrot/control.sock` (0600, inside
+the 0700 folder), on which a running `serve` accepts two commands from the
+CLI: `sign-in-code` and `revoke`. It makes `serve` the single writer of
+`credentials` while it runs.
 
 ### `cli` (changed)
-- `init` creates `credentials` with a signing key and the client, and prints
-  the client ID and secret once, for the connector's advanced settings.
-- `auth code` creates a one-time sign-in code and prints it.
-- `auth client` replaces the client secret (and prints the new one).
-- `auth revoke` deletes every refresh token and rotates the signing key.
+- `init` creates `credentials` with a signing key; `init --force` rewrites an
+  existing one (used to move from the static-token format).
+- `auth code` asks the running `serve` for a sign-in code over `control.sock`
+  and prints it; without a running `serve` it says to start it.
+- `auth revoke` asks the running `serve` to revoke; without a running `serve`
+  it takes the lock and rewrites `credentials` itself.
 - `rotate-token` is removed.
-
-### `config` (changed)
-The `credentials` schema below; every write stays atomic.
 
 ---
 
 ## Contracts
 
+### Settings (added to DES-001's `Settings`)
+
+```rust
+pub public_url: Option<String>,        // required by OAuth; https, host only, no path
+pub oauth_client_hosts: Vec<String>,   // default ["claude.ai", "claude.com"]: allowed CIMD client_id hosts
+```
+
+`issuer`, `resource`, every endpoint URL in the metadata, and the expected
+`iss` and `aud` of access tokens come from `public_url`, never from the `Host`
+header. `serve` refuses to start without a valid `public_url`. The URL entered
+in the Claude connector must be `<public_url>/mcp`.
+
 ### `credentials`
 
 ```toml
-# ~/.config/herdr-parrot/credentials — 0600, written atomically
+# ~/.config/herdr-parrot/credentials — 0600, written atomically (DES-001)
 signing_key = "<64 hex: 32 random bytes>"     # HMAC-SHA256 key for access tokens
-
-[client]
-id = "<32 hex>"
-secret_sha256 = "<64 hex>"                    # the secret itself is printed once, never stored
-
-[sign_in_code]                                # present only while a code is pending
-sha256 = "<64 hex>"
-expires_at = 1798000000                       # Unix seconds; 5 minutes after `auth code`
-failed_attempts = 0
 
 [[refresh_tokens]]
 sha256 = "<64 hex>"
-expires_at = 1800592000                       # 30 days after issue
+family = "<32 hex>"                           # one family per authorization-code grant
+client_id = "https://claude.ai/…"             # the CIMD URL it was issued to
+expires_at = 1800592000                       # Unix seconds; 30 days after issue
+rotated = false                               # true once exchanged; kept until expiry for reuse detection
 ```
+
+No client secrets and no sign-in code live here: CIMD clients are public, and
+the sign-in code exists only in `serve`'s memory.
+
+**Single writer.** While `serve` runs it holds an exclusive lock on
+`credentials.lock` (`std::fs::File::try_lock`, stable since Rust 1.89) for its
+whole lifetime, and serializes every read-modify-write of `credentials`
+(refresh rotation, family revocation, `revoke`) behind one
+`tokio::sync::Mutex`. CLI commands that change state try the lock: if `serve`
+holds it they go through `control.sock`; if not, they hold the lock while
+rewriting the file. Two writers never interleave, so a revoke cannot be undone
+by a concurrent refresh.
+
+**Startup.** `serve` prunes expired `refresh_tokens` before it starts
+listening. It refuses to start, naming the fix, when `credentials` has no
+`signing_key` or is in the static-token format (a `token` key and no
+`signing_key`): "run `herdr-parrot init --force`". Nothing reads a `token`
+key any more, so a leftover static token can never authenticate.
 
 ### Discovery
 
-Unauthenticated, `GET` only, served for every host in `allowed_hosts`; `<host>`
-is the request's `Host`.
+Unauthenticated, `GET` only, behind DES-001's host guard.
 
 - `/.well-known/oauth-protected-resource/mcp` and
   `/.well-known/oauth-protected-resource`:
-  `{"resource":"https://<host>/mcp","authorization_servers":["https://<host>"],"bearer_methods_supported":["header"]}`
+  `{"resource":"<public_url>/mcp","authorization_servers":["<public_url>"],"bearer_methods_supported":["header"]}`
 - `/.well-known/oauth-authorization-server`:
-  `{"issuer":"https://<host>","authorization_endpoint":"https://<host>/authorize","token_endpoint":"https://<host>/token","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"]}`
+  `{"issuer":"<public_url>","authorization_endpoint":"<public_url>/authorize","token_endpoint":"<public_url>/token","response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"],"client_id_metadata_document_supported":true,"authorization_response_iss_parameter_supported":true}`
   — no `registration_endpoint`.
+
+### Client ID Metadata Documents
+
+A `client_id` is an HTTPS URL; the document at that URL describes the client.
+Fetching it is an outbound request, hardened against SSRF:
+
+- `client_id` must be `https://`, with a path, no userinfo, no fragment, and a
+  host in `oauth_client_hosts`.
+- One `reqwest` client: `https_only(true)`, `redirect(Policy::none())`,
+  `no_proxy()`, 3 s timeout, and a custom `dns_resolver` that drops loopback,
+  private (RFC 1918, ULA), link-local, CGNAT and unspecified addresses, so the
+  connection goes only to a vetted public address.
+- Body capped at 64 KB; the response must be `200` JSON.
+- The document must contain `client_id` equal to the URL and a non-empty
+  `redirect_uris`; `client_name` is optional and only ever shown HTML-escaped.
+- Cached per URL in memory for its `Cache-Control: max-age`, at most 24 hours,
+  default 1 hour. A failed fetch is not cached.
+
+### Redirect URIs
+
+A `redirect_uri` is accepted only if it matches an entry of the client's
+`redirect_uris` and Parrot's own rule:
+
+- `https://claude.ai/api/mcp/auth_callback` and
+  `https://claude.com/api/mcp/auth_callback`: exact string match.
+- Loopback (RFC 8252 §7.3, §8.3): scheme `http`, host exactly `127.0.0.1`,
+  `[::1]` or `localhost`, no userinfo, no fragment; the **port is ignored**
+  when matching (Claude Code picks a free port), the path must match.
+- Anything else is refused.
+
+The authorization code stays bound to the exact `redirect_uri` sent to
+`/authorize`, port included, and `/token` must receive the same value.
 
 ### `/authorize`
 
-- `GET` requires `response_type=code`, the registered `client_id`, a
-  `redirect_uri` exactly equal to one of
-  `https://claude.ai/api/mcp/auth_callback` or
-  `https://claude.com/api/mcp/auth_callback`, `code_challenge` with
-  `code_challenge_method=S256`, `state`, and `resource` equal to
-  `https://<host>/mcp`. Anything wrong with `client_id` or `redirect_uri`
-  gets an error page and **no redirect**; other errors redirect with
-  `error=invalid_request`. A valid request shows a page asking for the code
-  from `herdr-parrot auth code`. It never approves on its own.
-- `POST` carries the same parameters plus `code`. The code is checked in
-  constant time against `sign_in_code.sha256` and its expiry. On success the
-  pending code is deleted (single use) and the browser is redirected to
-  `redirect_uri?code=<authorization code>&state=<state>`. Each failure
-  increments `failed_attempts`; at 5 the pending code is deleted.
-- Authorization codes: 32 random bytes, kept in memory only, single use,
-  valid 60 seconds, bound to `client_id`, `redirect_uri`, `code_challenge` and
-  `resource`. A restart loses them, which only means signing in again.
+- `GET` requires `response_type=code` (otherwise `unsupported_response_type`),
+  a CIMD `client_id`, an allowed `redirect_uri`, `code_challenge_method=S256`
+  (`plain` refused), a `code_challenge` of exactly 43 base64url characters,
+  `state`, and `resource` equal to `<public_url>/mcp`. A bad `client_id` or
+  `redirect_uri` gets an error page and **no redirect**; other errors redirect
+  with `error`, `state` and `iss`.
+- A valid request shows a page naming who asks and for what: "‹client_name›
+  (‹client_id host›) wants access to herdr-parrot at ‹public_url›", and a field
+  for the code from `herdr-parrot auth code`. It never approves on its own.
+  The page is sent with `Content-Security-Policy: frame-ancestors 'none'`,
+  `X-Frame-Options: DENY` and `Cache-Control: no-store`.
+- `POST` carries every parameter again plus `code`, and **re-validates all of
+  them from scratch** (client document, redirect URI, challenge format and
+  method, resource, state); nothing from the `GET` is trusted.
+- **Sign-in code.** `auth code` makes `serve` generate 8 characters from an
+  unambiguous alphabet and keep, in memory, its SHA-256, its expiry (5
+  minutes) and an attempt counter; a new code replaces the old one. A `POST`
+  takes a `tokio::sync::Mutex` around check-and-increment, so parallel guesses
+  are serialized and at most 5 are ever checked; at 5 failures the code is
+  discarded. A correct code is compared in constant time and discarded on use.
+- **Rate limit.** At most 5 `POST /authorize` per client IP per 10 minutes;
+  beyond that, `429` without checking or counting the guess. The client IP is
+  the right-most `X-Forwarded-For` entry when the TCP peer is loopback (the
+  tunnel), otherwise the peer address. Someone who knows the URL can still
+  burn a pending code from many addresses; that only costs the user a new
+  `auth code`.
+- On success the browser is redirected to
+  `redirect_uri?code=<authorization code>&state=<state>&iss=<public_url>`.
+- **Authorization codes**: 32 random bytes, in memory only, single use, valid
+  60 seconds, bound to `client_id`, `redirect_uri`, `code_challenge` and
+  `resource`. After redemption the record keeps the refresh-token family it
+  produced until the code's expiry: a second redemption is refused with
+  `invalid_grant` and **revokes that family**.
 
 ### `/token`
 
-Client authentication by `client_secret_basic` or `client_secret_post`, checked
-by comparing SHA-256 hashes in constant time.
+Public clients only (`token_endpoint_auth_method` `none`): no client secret;
+`client_id` is sent in the body and must match the one bound to the code or
+refresh token. Every response carries `Cache-Control: no-store`.
 
-- `grant_type=authorization_code`: requires `code`, `redirect_uri`,
-  `code_verifier` (S256 of it must equal the stored challenge) and `resource`
-  equal to the one bound to the code.
-- `grant_type=refresh_token`: requires `refresh_token` and `resource`. The
-  presented token's hash must be in `refresh_tokens` and unexpired; it is
-  removed and a new one stored in the same atomic write (rotation).
+- `grant_type=authorization_code`: requires `code`, `client_id`,
+  `redirect_uri` (identical to the one bound to the code), `resource`, and
+  `code_verifier` of 43–128 characters from `[A-Za-z0-9-._~]`, whose S256 must
+  equal the stored challenge. Issues a new family.
+- `grant_type=refresh_token`: requires `refresh_token`, `client_id` and
+  `resource`. Under the `credentials` lock: an unexpired, unrotated entry is
+  marked `rotated` and a new entry in the same family is added (one atomic
+  write); an entry that is **already rotated** means the token was reused,
+  so the **whole family is deleted** and the request fails with
+  `invalid_grant`.
 - Success: `{"access_token":"…","token_type":"Bearer","expires_in":3600,"refresh_token":"…"}`.
-  Errors follow OAuth 2.1 (`invalid_grant`, `invalid_client`,
-  `invalid_request`), `400` or `401`, never with detail about which check
-  failed.
+- Errors follow RFC 6749 §5.2 / OAuth 2.1: `invalid_request`, `invalid_grant`,
+  `unsupported_grant_type`, `invalid_client` (unknown or mismatched
+  `client_id`; `400`, since public clients never authenticate with an
+  `Authorization` header). The body never says which check failed.
 
 ### Access tokens
 
-`base64url(payload) "." base64url(HMAC-SHA256(signing_key, base64url(payload)))`,
-payload `{"aud":"https://<host>/mcp","exp":<unix>,"iat":<unix>}`. Valid when
-the signature matches in constant time, `exp` is in the future, and `aud`
-equals `https://<request Host>/mcp`. Not stored anywhere.
+`base64url(payload) "." base64url(HMAC-SHA256(signing_key, base64url(payload)))`
+with payload
+`{"iss":"<public_url>","aud":"<public_url>/mcp","client_id":"<CIMD URL>","iat":<unix>,"exp":<unix>}`.
+
+Verification, in this order:
+1. Reject anything over 4 KB or not of the form `part.part`.
+2. Check the MAC over the received base64url payload bytes with
+   `hmac::Mac::verify_slice` (constant time), **before** decoding or parsing
+   the payload.
+3. Decode and parse; require `iss` equal to `public_url` and `aud` equal to
+   `<public_url>/mcp`.
+4. Time: the same `serve` process issues and verifies, so there is no skew
+   allowance: `exp` must be in the future and `iat` not in the future.
+
+Tokens are never stored.
 
 ### Spoken and logged
 
-Never logged: authorization codes, sign-in codes, client secrets, access or
-refresh tokens, `Authorization` headers. One line per OAuth request: path,
-outcome (`issued`, `refused`), duration.
+Never logged: authorization codes, sign-in codes, access or refresh tokens,
+`Authorization` headers, client documents. One line per OAuth request: path,
+outcome (`issued`, `refused`, `rate-limited`), duration; one line per CIMD
+fetch: host, outcome.
 
 ---
 
 ## Dependencies
 
-Verified on crates.io on 2026-12-22, added to DES-001's list; anything else
-is an escalation.
+Verified on crates.io on 2026-12-22 and 2026-12-23, added to DES-001's list;
+anything else is an escalation.
 
 | Crate | Version | For |
 |-------|---------|-----|
-| `hmac` | 0.13.0 | access-token signatures |
-| `sha2` | 0.11.3 | SHA-256 for PKCE, hashed secrets and tokens, HMAC |
+| `hmac` | 0.13.0 | access-token signatures (`verify_slice`) |
+| `sha2` | 0.11.3 | SHA-256 for PKCE, hashed tokens and codes, HMAC |
 | `base64` | 0.23.1 | base64url for tokens and PKCE |
-| `getrandom`, `subtle` | as in DES-001 | random values, constant-time comparison |
+| `reqwest` | 0.13.5, `default-features = false`, features `rustls`, `json` | CIMD fetches with a custom DNS resolver |
+| `getrandom`, `subtle` | as in DES-001 | random values, constant-time code comparison |
 
 ---
 
 ## Usage Examples
 
 ```sh
-herdr-parrot init                 # prints the client ID and secret once
+herdr-parrot init                 # creates credentials with a signing key
+# config.toml: public_url = "https://laptop.example.ts.net"
 herdr-parrot serve
-# Claude app: Settings → Connectors → Add custom connector →
-#   URL https://laptop.example.ts.net/mcp, Advanced: client ID and secret
+# Claude app: Settings → Connectors → Add custom connector → URL https://laptop.example.ts.net/mcp
+# Claude Code: claude mcp add --transport http herdr-parrot https://laptop.example.ts.net/mcp
 herdr-parrot auth code            # when the sign-in page asks: prints e.g. K7Q2-M9XD
 herdr-parrot auth revoke          # lost phone: every client must sign in again
+herdr-parrot init --force         # once, when moving from the static-token iteration
 ```
 
 ---
@@ -259,13 +364,16 @@ herdr-parrot auth revoke          # lost phone: every client must sign in again
 
 ```
 src/oauth/
-  mod.rs        # routes
+  mod.rs        # routes, shared state
   metadata.rs   # the two discovery documents
-  authorize.rs  # page, one-time code check, authorization codes
-  token.rs      # both grants, client authentication, refresh rotation
+  cimd.rs       # client document fetch, SSRF-safe resolver, cache
+  redirect.rs   # redirect URI rules
+  authorize.rs  # page, sign-in code, rate limit, authorization codes
+  token.rs      # both grants, refresh families
   access.rs     # access-token sign and verify
+src/control.rs  # control.sock server and client
 tests/
-  oauth_flow.rs # end to end against the in-process app
+  oauth_flow.rs # end to end against the in-process app, with a local CIMD stub
 ```
 
 ---
@@ -273,48 +381,76 @@ tests/
 ## Feature
 
 - **Card**: EPIC001-F8 (tracked in `docs/tracker.md`)
-- **What it delivers**: OAuth sign-in for the Claude app's connector,
-  replacing DES-001's static token.
-- **Serves**: PRD-001/US-08, PRD-001/NFR-01 (AC-1, AC-3, AC-4 under OAuth)
-- **Depends on**: EPIC001-F1 (HTTP app, `credentials`, `allowed_hosts`).
+- **What it delivers**: OAuth sign-in for Claude clients, replacing DES-001's
+  static token.
+- **Serves**: PRD-001/US-08, PRD-001/US-05 (AC-1, AC-2 under OAuth),
+  PRD-001/NFR-01 (AC-1, AC-3, AC-4 under OAuth)
+- **Depends on**: EPIC001-F1 (HTTP app, host guard, `credentials`,
+  `public_url`).
 - **Acceptance**:
-  - [ ] The Claude app connector, configured with the client ID and secret,
-    completes sign-in with a code from `auth code` and then calls
-    `parrot_status`.
+  - [ ] The Claude app connector, given only `<public_url>/mcp`, completes
+    sign-in with a code from `auth code` and then calls `parrot_status`.
+  - [ ] Claude Code completes sign-in through a loopback redirect on a random
+    port and then calls `parrot_status`.
   - [ ] `/authorize` never redirects with a code without a valid one-time
-    code; a used, expired or fifth-wrong code is refused.
+    code; a used, expired or sixth guess is refused, and 20 parallel wrong
+    guesses check at most 5.
   - [ ] `/mcp` accepts only unexpired access tokens signed with the current
-    key and issued for its own URL; others get `401` with
+    key, with Parrot's `iss` and `aud`; others get `401` with
     `resource_metadata`.
-  - [ ] A refresh token works once; `auth revoke` makes every access and
-    refresh token fail immediately.
+  - [ ] A refresh token works once; presenting it again revokes its family;
+    `auth revoke` makes every token fail immediately, even while a refresh
+    runs concurrently.
+  - [ ] A CIMD `client_id` on a host outside `oauth_client_hosts`, or one that
+    resolves to a private address, is refused without a connection to it.
   - [ ] No token, code or secret appears in logs, at `RUST_LOG=trace`.
 
 ### Tasks
 
-#### T1: Discovery and access tokens
+#### T1: Discovery, `public_url` and access tokens
 - **What it delivers**: the metadata routes, access-token sign and verify, and
   the changed `auth` middleware.
-- **Design sections**: Contracts → Discovery, Access tokens; Components → auth.
-- **Acceptance**: tests cover a valid token, an expired one, a wrong
-  signature, a wrong audience and a rotated key; the `401` carries
-  `resource_metadata`.
+- **Design sections**: Contracts → Settings, Discovery, Access tokens;
+  Components → auth.
+- **Acceptance**: tests cover a valid token, an oversized one, a bad MAC
+  (rejected before parsing), wrong `iss`, wrong `aud`, expired, `iat` in the
+  future and a rotated key; metadata URLs come from `public_url` whatever the
+  `Host`; the `401` carries `resource_metadata`.
 
-#### T2: `/authorize` and the one-time code
-- **What it delivers**: `auth code`, the sign-in page, the code check and
-  authorization codes.
-- **Design sections**: Contracts → `credentials`, `/authorize`.
+#### T2: CIMD and redirect rules
+- **What it delivers**: the client document fetcher with its resolver and
+  cache, and the redirect URI rules.
+- **Design sections**: Contracts → Client ID Metadata Documents, Redirect
+  URIs.
+- **Acceptance**: tests against a local stub cover a valid document, a
+  `client_id` mismatch, a document over 64 KB, a redirect response, a host
+  outside the allowlist, a name resolving to `127.0.0.1` or `10.0.0.1`
+  (refused, no connection), and caching; loopback on a random port succeeds,
+  while non-loopback `http`, other hosts and `https://evil` with a
+  loopback-looking path fail with no redirect.
+
+#### T3: `/authorize`, the sign-in code and `control.sock`
+- **What it delivers**: `auth code` through `control.sock`, the page, the code
+  check with its mutex, the rate limit and authorization codes.
+- **Design sections**: Contracts → `/authorize`, `credentials` (single
+  writer); Components → control, cli.
 - **Acceptance**: tests cover an unknown client or redirect URI (no
-  redirect), a missing PKCE challenge, a wrong, expired, reused and
-  fifth-wrong code, and a successful redirect with `state`.
+  redirect), `plain` or malformed challenges, `unsupported_response_type`, a
+  wrong, expired, reused and sixth code, 20 parallel wrong guesses (at most 5
+  checked), the per-IP `429`, a `POST` whose parameters differ from the `GET`
+  (re-validated), the page headers, and a success redirect with `state` and
+  `iss`.
 
-#### T3: `/token`, refresh rotation and revocation
-- **What it delivers**: both grants, client authentication, `init`'s client,
-  `auth client`, `auth revoke`; `rotate-token` removed.
+#### T4: `/token`, refresh families, revocation and migration
+- **What it delivers**: both grants, refresh families, `auth revoke`, startup
+  pruning, `init --force`; static-token code and `rotate-token` removed.
 - **Design sections**: Contracts → `/token`, `credentials`; Components → cli.
-- **Acceptance**: tests cover a wrong verifier, a wrong secret, a reused
-  authorization code, refresh rotation (the old token fails), and revocation;
-  an end-to-end test runs the whole flow in process.
+- **Acceptance**: tests cover a malformed or wrong verifier, a mismatched
+  `client_id` or `redirect_uri`, a reused authorization code (family
+  revoked), refresh rotation, refresh reuse (family revoked), a revoke racing
+  a refresh (the token stays revoked), pruning at startup, and `serve`
+  refusing a static-token `credentials` with the `init --force` hint; an
+  end-to-end test runs the whole flow in process.
 
 ---
 
@@ -322,33 +458,42 @@ tests/
 
 | Question | Decided | Why |
 |----------|---------|-----|
-| How do clients authenticate? | Built-in OAuth 2.1, replacing the static token | claude.ai connectors may not send static headers; one auth path. → ADR-004 |
-| How do clients register? | One pre-registered client; ID and hashed secret in `credentials` | DCR is deprecated; CIMD needs outbound fetches. |
-| Allowed redirect URIs? | `https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`, exact match | The Claude app's callbacks; nothing else may receive a code. |
-| How is sign-in approved? | A one-time code from `herdr-parrot auth code`, single use, 5 minutes, 5 attempts | Only someone at the laptop can approve; no auto-approval. |
-| Access tokens? | HMAC-SHA256 signed, 1 hour, audience-bound, not stored | Nothing to steal from disk; the spec requires audience checks. |
-| Refresh tokens? | 30 days, stored as SHA-256, rotated on every use | Rotation limits a stolen token to one use; hashes are useless if read. |
-| How is everyone logged out? | `auth revoke`: delete refresh tokens, rotate the signing key | Replaces `rotate-token`; takes effect on the next request. |
-| Client secret storage? | SHA-256 hash only; printed once | Same rule as refresh tokens. |
+| How do clients authenticate? | Built-in OAuth 2.1, replacing the static token in the second iteration | Static headers are not guaranteed on claude.ai; one auth path. → ADR-004 |
+| How do clients register? | Client ID Metadata Documents; public clients (`none`) | Supported by default by Claude; pre-registration needs Anthropic's approval; DCR is deprecated. |
+| Which CIMD hosts? | `oauth_client_hosts`, default `claude.ai`, `claude.com` | Limits outbound fetches to known clients. |
+| How is the CIMD fetch hardened? | https only, no redirects, no proxy, 3 s, 64 KB, resolver drops non-public addresses, cache with TTL | The fetch target is chosen by whoever calls `/authorize`. |
+| Allowed redirect URIs? | Listed in the client's document, and either the two claude.ai/claude.com callbacks (exact) or loopback `http` on any port | Claude app and Claude Code callbacks; RFC 8252 for loopback. |
+| Where do issuer, resource and audience come from? | `public_url` in `config.toml`, never `Host` | Tunnels choose what `Host` to forward, and loopback speaks plain HTTP. |
+| How is sign-in approved? | A one-time code from `herdr-parrot auth code`, single use, 5 minutes, 5 checked attempts | Only someone at the laptop can approve; no auto-approval. |
+| Who writes `credentials`? | `serve` alone while it runs (lock file + mutex); the CLI goes through `control.sock` | Atomic rename prevents torn files, not lost updates. |
+| Brute force on the sign-in code? | Mutex around check-and-increment; 5 attempts; 5 POSTs per IP per 10 minutes | Parallel guesses cannot exceed the limit; burning the code needs many addresses. |
+| Access tokens? | HMAC-SHA256, 1 hour, `iss`/`aud`/`client_id`, MAC checked first with `verify_slice`, no skew | Nothing on disk; constant time; issuer and verifier share a clock. |
+| Refresh tokens? | 30 days, SHA-256 stored, rotated in families; reuse revokes the family; pruned at startup; no grace window | Detects stolen tokens; the file does not grow. |
+| Reused authorization code? | Refused, and its family revoked | OAuth 2.1 §4.1.3. |
+| `POST /authorize`? | Re-validates everything; page framed nowhere, never cached, names client and server | No trust in echoed fields; no clickjacking; the user sees what they approve. |
+| Moving from the static token? | `serve` refuses the old format and says to run `init --force`; the static-token code is deleted | A leftover token can never authenticate. |
+| How is everyone logged out? | `auth revoke`: delete refresh tokens, rotate the signing key | Takes effect on the next request. |
 
 ## Open Questions
 
-- Claude Code's OAuth callback is a `localhost` URI, which is not in the
-  allowed list. Once the static token is gone, how does Claude Code connect:
-  add its loopback callback, or another way?
-- Whether to add Client ID Metadata Documents later, once Claude clients'
-  support for them is confirmed.
+- Whether Claude Code's OAuth client uses CIMD. If it falls back to DCR,
+  which Parrot does not offer, Claude Code cannot sign in after F8. Check
+  before approval; the acceptance item above depends on it.
 
 ---
 
 ## References
 
 - [MCP authorization (2026-07-28)](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
+- [MCP client registration: Client ID Metadata Documents](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration)
+- [Claude connector authentication](https://claude.com/docs/connectors/building/authentication)
+- [Claude Code MCP](https://code.claude.com/docs/en/mcp.md)
 - [RFC 9728: OAuth Protected Resource Metadata](https://datatracker.ietf.org/doc/html/rfc9728)
 - [RFC 8414: Authorization Server Metadata](https://datatracker.ietf.org/doc/html/rfc8414)
 - [RFC 8707: Resource Indicators](https://www.rfc-editor.org/rfc/rfc8707.html)
+- [RFC 8252: OAuth for native apps (loopback redirects)](https://datatracker.ietf.org/doc/html/rfc8252)
+- [RFC 9207: Authorization server issuer identification](https://datatracker.ietf.org/doc/html/rfc9207)
 - [OAuth 2.1 draft](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1-13)
-- [Claude connector authentication](https://claude.com/docs/connectors/building/authentication)
 
 ## Related Documents
 

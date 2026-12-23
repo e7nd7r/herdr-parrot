@@ -59,9 +59,10 @@ plugin, no change to how the user starts Neovim.
 
 - Works with the default socket and with any `--listen` path.
 - Two OS-specific implementations to maintain, kept behind one trait.
-- On macOS the socket path comes from C unions in `libproc`, so that one
-  module needs `unsafe`; the crate's `unsafe_code` lint moves from `forbid` to
-  `deny`, with a single scoped exception that a CI check enforces.
+- On macOS the socket path comes from a C union in `libproc` and the working
+  directory from `proc_pidinfo`, so a few calls need `unsafe`. They live in a
+  small macOS-only workspace crate that exposes safe functions; the main crate
+  keeps `unsafe_code = "forbid"`.
 - A process the OS will not describe (another user's, or permission denied)
   yields no socket rather than an error.
 - Windows (named pipes) is out of scope.

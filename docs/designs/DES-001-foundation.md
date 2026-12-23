@@ -16,7 +16,7 @@ related_adrs: []
 related_designs: [DES-002, DES-003]  # OAuth and Neovim discovery, split out of this design
 supersedes: []
 changelog:
-  - 2026-12-14 (v1): Initial draft; revised in review round 1 (Neovim discovery split out to DES-003, OAuth to DES-002)
+  - 2026-12-14 (v1): Initial draft; revised in review round 1 (Neovim discovery split out to DES-003, OAuth to DES-002) and round 2 (host and Origin guard, public_url, log filters, ssh-style permission rule)
 ---
 
 # DES-001: Foundation — an authenticated remote MCP endpoint in front of Herdr
@@ -72,8 +72,11 @@ answering, organizing, alerts) adds tools on top of this base without changing i
   A socket round trip takes about 0.1 ms, so per-call connections cost nothing
   against NFR-02.
 - The Claude app's custom connectors call MCP servers from Anthropic's
-  infrastructure over public HTTPS, with a static `Authorization` header
-  (`static_headers` auth). Claude Code can send the same header.
+  infrastructure over public HTTPS. Claude's docs list a static
+  `Authorization` header (`static_headers`) for custom connectors, but users
+  report the field missing (see ADR-001), so it is not guaranteed for the
+  Claude app. Claude Code can send the header. The second iteration (DES-002)
+  replaces the token with OAuth, the dependable path for the Claude app.
 - The current scaffold serves stdio with an `echo` placeholder tool.
 
 ---
@@ -119,12 +122,12 @@ changes on every start).
 ```
  Claude app (phone) ──HTTPS──▶ Anthropic connector ──HTTPS──┐
                                                             ▼
- Claude Code (laptop) ──HTTPS or http://127.0.0.1──▶  tunnel / reverse proxy
+ Claude Code (laptop, remote URL) ──HTTPS──────────▶  tunnel / reverse proxy
                                                             │  (TLS ends here; external)
                                                             ▼
-                                   herdr-parrot serve  (127.0.0.1:<port>)
+ Claude Code (laptop, local) ──http://127.0.0.1──▶ herdr-parrot serve  (127.0.0.1:<port>)
                                    ┌──────────────────────────────────────┐
-                                   │ http:  request log → auth → /mcp     │
+                                   │ http:  host guard → log → auth → /mcp│
                                    │ auth:  Bearer == credentials (const.)│
                                    │ mcp:   rmcp handler, instructions,   │
                                    │        tools (parrot_status)         │
@@ -168,18 +171,28 @@ failed connect already means Herdr is not running. Only `parrot_status` pings,
 and it reports a protocol older than 17 as unsupported.
 
 ### `auth`
-Axum middleware in front of `/mcp`. Reads `credentials` on each request, so a
-rotation takes effect at once, and compares the presented bearer token in
+Axum middleware in front of `/mcp`. Reads `credentials` on each request with
+`tokio::fs` (never a blocking read on the runtime), so a rotation takes effect
+at once, and compares the presented bearer token in
 constant time. If `credentials` is missing, unreadable, or holds an empty or
 whitespace-only token, every request is rejected: an empty value is never
 compared. Anything that fails gets `401` and never reaches the MCP handler.
 
 ### `http`
-Builds the axum app: the request log, the auth layer, and rmcp's
-`StreamableHttpService` mounted at `/mcp`. Binds the configured loopback
-address only, sets rmcp's `allowed_hosts` to loopback (`localhost`,
-`127.0.0.1`, `::1`, always) plus every host in the configured
-`allowed_hosts`, uses JSON responses, and shuts down cleanly on Ctrl-C.
+Builds the axum app, outermost first: the **host guard**, the request log,
+the auth layer, and rmcp's `StreamableHttpService` mounted at `/mcp`. The host
+guard wraps the whole router, so it runs before auth and before every route
+(`/mcp` now, the OAuth routes of DES-002 later). It allows the host of
+`public_url`, every host in `allowed_hosts`, and loopback (`localhost`,
+`127.0.0.1`, `[::1]`) always, matching the `Host` header with or without a
+port (`127.0.0.1:8787`, `[::1]:8787`); anything else gets `421 Misdirected
+Request` and reaches nothing else. The same guard validates `Origin`, as the
+MCP streamable HTTP transport requires: no `Origin` header (non-browser
+clients) passes; an `Origin` whose host is not in the allowed set, or that is
+`null`, gets `403`. rmcp's own `allowed_hosts` check is set to
+the same list and kept as defence in depth (it covers `/mcp` only, and runs
+after auth). Binds the configured loopback address only, uses JSON responses,
+and shuts down cleanly on Ctrl-C.
 Runs **stateless**: no `Mcp-Session-Id`, no sessions in memory, so a restart
 of `serve` never strands a client. rmcp 3.13's `StreamableHttpServerConfig`
 defaults to `legacy_session_mode = true` (sessions for protocol versions
@@ -194,7 +207,12 @@ tool router. In this feature, one tool: `parrot_status`. Every tool runs inside
 `tokio::time::timeout` with the configured deadline (default 10 s), on top of
 the 3 s limit on each Herdr call, so a voice reply never stalls for long. A
 tool that legitimately runs longer (for example a future "wait for the agent
-to finish") declares its own, longer deadline.
+to finish") declares its own, longer deadline. Each tool also declares
+whether it has side effects (`agent.prompt`, `pane.send_input`, …): when such
+a tool hits its deadline after its write may have reached Herdr, it reports
+"sent, but no confirmation yet" rather than a failure, so the user does not
+retry and send the same prompt twice. Read-only tools keep the generic
+timeout sentence.
 
 ### `speech`
 Turns every error a tool can meet into one short sentence that is safe to
@@ -220,10 +238,13 @@ design revision.
 # Address Parrot listens on. Must be a loopback address.
 listen = "127.0.0.1:8787"
 
-# Hostnames the tunnels serve. Several tunnels can run at once, e.g.
-# ["laptop.example.ts.net", "parrot.example.com"]. Loopback is always
-# allowed; a request whose Host header is in neither is rejected, which
-# protects against DNS rebinding.
+# Public base URL of the tunnel, https only, e.g. "https://laptop.example.ts.net".
+# Its host is allowed by the host guard; DES-002 builds OAuth URLs from it.
+public_url = ""
+
+# Extra hostnames, e.g. a second tunnel: ["parrot.example.com"]. Loopback is
+# always allowed; a request whose Host is none of these is rejected before
+# anything else runs, which protects against DNS rebinding.
 allowed_hosts = []
 ```
 
@@ -240,6 +261,7 @@ then extracted into one serde struct:
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub listen: SocketAddr,          // default 127.0.0.1:8787
+    pub public_url: Option<String>,  // default none; checked at startup: https, host only, no path
     pub allowed_hosts: Vec<String>,  // default []: loopback is always added
     pub tool_deadline_secs: u64,     // default 10: whole-tool limit, unless a tool sets its own
     pub herdr_max_reply_mb: u32,     // default 8: largest reply line read from Herdr
@@ -248,27 +270,37 @@ pub struct Settings {
 
 Secrets never go through figment. The token is read separately from
 `credentials`, so it cannot be set or overridden by an environment variable
-and never appears in a dump of `Settings`. Reading `credentials` also checks
-its mode is 0600.
+and never appears in a dump of `Settings`. Its permissions are checked once,
+at startup (below); the per-request read does not check the mode again.
 
 ```toml
 # ~/.config/herdr-parrot/credentials — never versioned, never logged.
 token = "<64 lowercase hex characters: 32 random bytes from the OS>"
 ```
 
-Every write to `credentials` is atomic: create a temporary file in the same
-folder with mode 0600 before writing any byte, write, `fsync`, then `rename`
-it over `credentials`. A reader therefore sees the old token or the new one,
+Every write to `credentials` is atomic:
+
+1. open a temporary file with a random name in the same folder, with
+   `create_new(true)`, `mode(0o600)` and `O_NOFOLLOW` (`OpenOptionsExt`), so it
+   never exists with looser permissions and never follows a planted link;
+2. write, then `fsync` the file;
+3. `rename` it over `credentials`;
+4. `fsync` the folder, so the rename survives a crash;
+5. on any error, remove the temporary file.
+ A reader therefore sees the old token or the new one,
 never a partial file, and the file never exists with looser permissions.
 
 `serve` refuses to start, with a one-line message, when `credentials` is
-missing or holds an empty token, or `listen` is not a loopback address. While
+missing or holds an empty token, `credentials` is readable or writable by
+group or others, the folder is not 0700, or `listen` is not a loopback
+address. This is ssh's rule for private keys: loose permissions are an error,
+not a warning. While
 running, an empty or unreadable `credentials` rejects every request.
 
 `serve` starts but logs a warning when:
-- `allowed_hosts` is empty: every request through a tunnel will be rejected
-  by the host check, which otherwise looks like a broken tunnel;
-- `credentials` is not mode 0600, or the folder is not 0700.
+- `public_url` is unset and `allowed_hosts` is empty: every request through a
+  tunnel will be rejected by the host guard, which otherwise looks like a
+  broken tunnel.
 
 ### Herdr client
 
@@ -325,7 +357,8 @@ pub trait Spoken { fn spoken(&self) -> String; }
 | `Timeout` | "Herdr didn't answer in time." |
 | `UnsupportedProtocol { found }` | "This Herdr is too old; Parrot needs protocol 17 or newer and found {found}." |
 | `Io(_)` | "Parrot couldn't talk to Herdr." (details go to the log only) |
-| tool deadline reached | "That took too long, so I stopped waiting." |
+| tool deadline reached, read-only tool | "That took too long, so I stopped waiting." |
+| tool deadline reached, side-effect tool, write may have gone out | "I sent it, but I don't have a confirmation yet." (not marked `isError`) |
 | `Remote { .. }` | "Herdr refused that request." (details go to the log only) |
 | `Malformed(_)` | "Herdr sent an answer Parrot couldn't read." (details go to the log only) |
 
@@ -366,7 +399,8 @@ Later features append their own rules.
 |---------|----------|
 | `POST /mcp` with `Authorization: Bearer <token>` | handled by rmcp, JSON response |
 | `/mcp` with no, malformed or wrong token | `401`, `WWW-Authenticate: Bearer`, body `unauthorized`; Herdr is not called |
-| `Host` not loopback and not in `allowed_hosts` | rejected by rmcp's host check (DNS-rebinding protection) |
+| any path, `Host` not loopback, not `public_url`'s host and not in `allowed_hosts` | `421`, before auth and before any route (DNS-rebinding protection) |
+| any path, `Origin` present and not an allowed host (or `null`) | `403`, in the same guard; no `Origin` passes |
 | `GET /mcp` or `DELETE /mcp`, authenticated | `405 Method Not Allowed`, `Allow: POST` (no sessions, no server-sent stream) |
 | any other path | `404` |
 
@@ -377,9 +411,19 @@ method, path, status, duration in ms; one line per tool call: tool name,
 outcome, duration in ms. Never logged: the `Authorization` header, the token,
 request or response bodies, tool output, pane text.
 
-Dependencies log message bodies at debug and trace, so Parrot always appends
-`rmcp=warn,hyper=warn` to the filter, after whatever `RUST_LOG` says. Even
-`RUST_LOG=trace` cannot make them print a request, a response or a header.
+Dependencies log message bodies at debug and trace, and appending directives
+to `RUST_LOG` is not enough: `EnvFilter` applies the most specific matching
+directive, so `RUST_LOG=rmcp::transport=trace` would beat `rmcp=warn`. Parrot
+therefore puts **two filters** on the log layer, and an event must pass both
+(`layer.with_filter(env_filter.and(cap))`):
+
+1. the `RUST_LOG` `EnvFilter` (default `info`);
+2. a fixed `tracing_subscriber::filter::Targets` built in code, which caps
+   `rmcp`, `hyper`, `hyper_util`, `h2`, `axum`, `tower`, `tower_http` at
+   `WARN` and leaves other targets at `TRACE`.
+
+No `RUST_LOG` value can raise those crates past `WARN`. Parrot's own code never
+logs bodies, headers or tokens at any level.
 
 ---
 
@@ -428,7 +472,8 @@ Claude Code (`~/.claude.json` or `.mcp.json`):
 
 Claude app: Settings → Connectors → Add custom connector → URL
 `https://laptop.example.ts.net/mcp`, request header `authorization` =
-`Bearer <token>`.
+`Bearer <token>`, where the header field is offered (see ADR-001). Where it
+is not, the Claude app waits for DES-002's OAuth sign-in.
 
 ---
 
@@ -501,9 +546,9 @@ docs/
   folder.
 - **Acceptance**: `init` creates the folder 0700 and `credentials` 0600 and
   refuses a second run; `rotate-token` changes the token through an atomic
-  write (temporary file at 0600, `fsync`, `rename`); `serve` refuses a missing
-  or empty token and a non-loopback `listen`, and warns about an empty
-  `allowed_hosts`, a `credentials` not at 0600 and a folder not at 0700.
+  write; `serve` refuses a missing or empty token, a group- or world-readable
+  `credentials`, a folder not at 0700 and a non-loopback `listen`, and warns
+  when neither `public_url` nor `allowed_hosts` is set.
 
 #### T3: HTTP and authentication
 - **What it delivers**: the axum app, bearer middleware, host check, request
@@ -514,8 +559,12 @@ docs/
   enforced on the next request; an emptied or unreadable `credentials` rejects
   every request, including one with an empty bearer; authenticated `GET` and
   `DELETE` on `/mcp` get `405` and no response carries `Mcp-Session-Id`; an
-  unknown `Host` is rejected; with `RUST_LOG=trace`, captured logs from a full
-  request contain neither the token nor any pane text.
+  unknown `Host` gets `421` on every path without reaching auth, while
+  `127.0.0.1:8787`, `[::1]:8787` and `public_url`'s host pass; a foreign or
+  `null` `Origin` gets `403`, no `Origin` passes; with
+  `RUST_LOG=trace` and with per-module directives such as
+  `rmcp::transport=trace,hyper::proto=trace`, captured logs from a full request
+  contain neither the token nor any pane text.
 
 #### T4: MCP handler and status tool
 - **What it delivers**: the `Parrot` handler with server identity and
@@ -525,7 +574,9 @@ docs/
 - **Acceptance**: in-process tests show the instructions in `initialize`,
   `parrot_status`'s sentence against the fake Herdr, protocols 17 and 19
   accepted and 16 answered with `UnsupportedProtocol`, a tool past its
-  deadline answered with the deadline sentence, and each `HerdrError`
+  deadline answered with the deadline sentence (and a side-effect test tool
+  past its deadline after writing answered with the "sent, but no
+  confirmation yet" sentence), and each `HerdrError`
   returned as its sentence with `is_error`. Every in-process test shuts the
   server down gracefully (cancel the client, then await the server task with
   a timeout and assert it ended `Ok`), never with `abort()`.
@@ -544,7 +595,7 @@ docs/
 
 | Question | Decided | Why |
 |----------|---------|-----|
-| How do clients authenticate? | Static bearer token, no OAuth | Both clients support a fixed header; OAuth needs an authorization server. → ADR-001 |
+| How do clients authenticate? | Static bearer token, for this first iteration only | Claude Code sends a fixed header; OAuth (DES-002) replaces the token in the second iteration. → ADR-001, superseded by ADR-004 |
 | Where does the token live? | `~/.config/herdr-parrot/credentials`, 0600, separate from `config.toml` | AWS CLI layout: config can be versioned, secrets cannot. An environment variable would need a file anyway. |
 | How is it rotated? | `rotate-token`, written atomically; the server re-reads `credentials` per request | The old token stops working at once, no restart, and no request sees a partial file. |
 | What if `credentials` is empty or unreadable at runtime? | Reject every request | Comparing against an empty value could admit an empty bearer. |
@@ -559,12 +610,17 @@ docs/
 | Streaming or JSON responses? | JSON (`json_response`) | Tools are request–response; avoids tunnels' uneven streaming support. |
 | Stateful or stateless? | Stateless: `legacy_session_mode = false`, set explicitly | No feature needs server-initiated messages, and stateless survives restarts. Revisit for push notifications. |
 | How long may a tool run? | `tokio::time::timeout` per tool, 10 s default, configurable; long-running tools set their own; 3 s per Herdr call stays | Several Herdr calls in one tool could otherwise add up to a long silence. |
-| What does `serve` warn about at startup? | Empty `allowed_hosts`; `credentials` not 0600; folder not 0700 | Each looks like a different failure later (a broken tunnel, a leaked secret). |
+| A side-effect tool hits its deadline? | Report "sent, but no confirmation yet", not a failure | The write may already be in Herdr; a failure would invite a duplicate retry. |
+| What does `serve` warn about at startup? | No `public_url` and empty `allowed_hosts` | Otherwise every tunneled request fails the host guard, which looks like a broken tunnel. |
+| Loose permissions on `credentials`? | Refuse to start (like ssh); no per-request mode check | One rule; a secret readable by others is an error, and the check is not repeated on the hot path. |
+| How is `credentials` read per request? | `tokio::fs` | No blocking file I/O on the async runtime. |
+| Where is the host checked? | One outermost guard over the whole router, before auth; rmcp's check kept as defence in depth | rmcp's check covers `/mcp` only and runs after auth, so unknown hosts got `401` and non-MCP routes had no check. |
+| Is `Origin` validated? | Yes, in the host guard: absent passes, foreign or `null` gets `403` | Required by the MCP streamable HTTP transport against DNS rebinding. |
 | One public host or several? | An `allowed_hosts` list; loopback always allowed | Tailscale and Cloudflare (or any two tunnels) can serve Parrot at the same time. |
 | Where are listen address and allowed hosts set? | `config.toml` | Keeps the launch command plain; holds no secrets, so it can be versioned. |
 | How are settings loaded? | `figment`: defaults, `config.toml`, `HERDR_PARROT_*` env vars, last wins | One typed struct, overridable per run without editing the file. |
-| Do secrets go through figment? | No: `credentials` is read on its own, with a 0600 check | A secret can then never leak through an env var or a settings dump. |
-| Can `RUST_LOG` expose bodies? | No: `rmcp` and `hyper` are always clamped to `warn` | They log JSON-RPC messages at debug/trace; the guarantee must hold at any level. |
+| Do secrets go through figment? | No: `credentials` is read on its own | A secret can then never leak through an env var or a settings dump. |
+| Can `RUST_LOG` expose bodies? | No: the `RUST_LOG` filter AND a fixed `Targets` cap (HTTP and MCP crates at `warn`) | Appended directives lose to more specific ones; a second filter cannot be overridden. |
 | Where does CI run? | GitHub-hosted `ubuntu-latest` and `macos-latest` | The dev machine is macOS and later features add macOS-only code; fork PRs on a public repo must not run on a personal machine. |
 | How do errors reach the user? | One spoken sentence per error type | Replies are spoken; details stay in the log. |
 | Which Herdr errors exist? | One `HerdrError` (thiserror): `NotRunning`, `Io`, `Timeout`, `Malformed`, `Remote`, plus `UnsupportedProtocol` from `parrot_status` | `Io` keeps permission and reset errors from being misreported as "not running". |

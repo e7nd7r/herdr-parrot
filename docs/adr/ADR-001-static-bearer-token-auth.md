@@ -2,11 +2,16 @@
 title: "ADR-001: Authenticate clients with a static bearer token, not OAuth"
 date: 2026-12-14
 status: proposed          # proposed while its PR is open; accepted at merge, then never changed
+superseded_by: ADR-004    # OAuth replaces the static token in the second implementation iteration
 design: DES-001           # the design that made this decision
 supersedes: []            # earlier ADRs this one replaces
 ---
 
 # ADR-001: Authenticate clients with a static bearer token, not OAuth
+
+> **Superseded by ADR-004.** The static bearer token stays in force for the
+> first implementation iteration (DES-001); built-in OAuth (ADR-004, DES-002)
+> replaces it in the second iteration.
 
 ## Context
 
@@ -17,12 +22,27 @@ who reaches the endpoint can read agents' screens and type into them, which
 means running commands on the laptop. Parrot is therefore the only gate
 (PRD-001 NFR-01, US-05 AC-3).
 
-There is one user and two clients. Both clients can send a fixed
-`Authorization` header: Claude Code through `headers` in its MCP config
-(with `${VAR}` expansion), and claude.ai custom connectors through the
-`static_headers` auth type, available on every plan
-([connector authentication](https://claude.com/docs/connectors/building/authentication),
-[Claude Code MCP](https://code.claude.com/docs/en/mcp.md)). The MCP
+There is one user and two clients. Claude Code can send a fixed
+`Authorization` header through `headers` in its MCP config
+([Claude Code MCP](https://code.claude.com/docs/en/mcp.md)). For claude.ai
+custom connectors, the documentation and practice disagree (checked
+2026-12-23):
+
+- [Connector authentication](https://claude.com/docs/connectors/building/authentication)
+  lists a `static_headers` auth type ("Fixed credential (API key or bearer
+  token) sent as a request header") for custom connectors on Free, Pro, Max,
+  Ultra, Team and Enterprise; on Team and Enterprise an Owner adds the
+  connector and enters the credential for everyone. The page does not call it
+  beta.
+- Users report the header field not being available:
+  [anthropics/claude-ai-mcp#10](https://github.com/anthropics/claude-ai-mcp/issues/10)
+  ("Support custom headers for connectors", open, the tracking issue for
+  duplicates) and
+  [anthropics/claude-code#88704](https://github.com/anthropics/claude-code/issues/88704)
+  (custom connectors "currently OAuth-only", closed).
+
+So the static token is dependable for Claude Code, but not guaranteed for
+claude.ai. The MCP
 specification's standard mechanism is OAuth 2.1, which needs an
 authorization server.
 
@@ -67,7 +87,8 @@ not pay for an authorization server.
   rotation in under 5 minutes.
 - Both clients share one token, so rotating it means re-adding the claude.ai
   connector (its auth cannot be edited) and updating Claude Code's variable.
-- Clients that cannot send a custom header (ChatGPT connectors, as of this
-  writing) cannot connect.
+- Clients that cannot send a custom header cannot connect: ChatGPT
+  connectors, and possibly claude.ai connectors where the header field is not
+  offered (see Context). That gap is what ADR-004 closes.
 - Revisit, with a superseding ADR, if Parrot gains a second user, needs
   per-client revocation, or is published in a connector directory.

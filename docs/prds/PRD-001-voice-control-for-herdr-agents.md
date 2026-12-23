@@ -12,6 +12,7 @@ changelog:
   - 2026-12-13: Workspace allowlist dropped from NFR-01
   - 2026-12-13: Stdio port criterion dropped from NFR-01 (transport is a design decision); served by EPIC-001, DES-001 started
   - 2026-12-22: US-08 OAuth sign-in (DES-002) and US-09 Neovim discovery (DES-003) added after DES-001 review round 1
+  - 2026-12-23: US-08 AC-1 covers sign-in with only the URL (CIMD) and Claude Code; US-05 and NFR-01 traced to DES-002 as well
 ---
 
 # PRD-001: Voice control for Herdr agents
@@ -151,8 +152,9 @@ laptop.
 
 **Acceptance criteria**
 - [ ] AC-1: Given I add Parrot as a custom connector in the Claude app with
-  the client details Parrot gave me, when I sign in and enter the code from my
-  laptop's terminal, then the connector works and status calls answer.
+  only its URL, when I sign in and enter the code from my laptop's terminal,
+  then the connector works and status calls answer. The same holds for Claude
+  Code on the laptop.
 - [ ] AC-2: Given someone opens the sign-in page without a current code from
   my laptop, then they cannot complete sign-in; a code works only once and
   only for a few minutes.
@@ -241,11 +243,11 @@ _None stated yet._
 | US-02 | — (open) | — | — | — |
 | US-03 | — (open) | — | — | — |
 | US-04 | — (open) | — | — | — |
-| US-05 | — (open) | — | — | — |
+| US-05 | DES-001 (AC-3), DES-002 (AC-1, AC-2 under OAuth) | EPIC001-F1, EPIC001-F8 | — | — |
 | US-06 | — (open) | — | — | — |
 | US-07 | — (open) | — | — | — |
 | US-08 | DES-002 | EPIC001-F8 | — | — |
 | US-09 | DES-003 | EPIC001-F9 | — | — |
-| NFR-01 | DES-001 | EPIC001-F1 | — | — |
+| NFR-01 | DES-001, DES-002 | EPIC001-F1, EPIC001-F8 | — | — |
 | NFR-02 | DES-001 | EPIC001-F1 | — | — |
 | NFR-03 | — (open) | — | — | — |

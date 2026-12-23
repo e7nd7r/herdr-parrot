@@ -10,47 +10,64 @@ supersedes: [ADR-001]     # earlier ADRs this one replaces
 
 ## Context
 
-ADR-001 chose a static bearer token. Since then: claude.ai connectors may not
-send static headers, and a `401` can make Claude Code start OAuth discovery
-on its own. The MCP specification (2026-07-28) defines OAuth 2.1 as the
-standard: Protected Resource Metadata, audience-bound tokens, PKCE, and
-pre-registration or Client ID Metadata Documents for clients (Dynamic Client
-Registration is deprecated). There is still one user, and Parrot is still the
-only gate in front of Herdr's unauthenticated socket.
+ADR-001 chose a static bearer token for the first implementation iteration.
+Claude Code can send it. For claude.ai custom connectors, checked on
+2026-12-23:
+
+- [Claude's connector docs](https://claude.com/docs/connectors/building/authentication)
+  list a `static_headers` auth type for custom connectors on all plans, but
+  users report the header field missing:
+  [anthropics/claude-ai-mcp#10](https://github.com/anthropics/claude-ai-mcp/issues/10)
+  (open, tracking issue) and
+  [anthropics/claude-code#88704](https://github.com/anthropics/claude-code/issues/88704)
+  (closed). A static token is therefore not guaranteed for the Claude app.
+- The same docs list "OAuth 2.0 with Client ID Metadata Document" as
+  supported by default, selected when the authorization server advertises
+  `client_id_metadata_document_supported` and the `none` token endpoint auth
+  method. Manually entered OAuth client credentials need Anthropic's approval.
+
+The MCP specification (2026-07-28) defines OAuth 2.1 as the standard:
+Protected Resource Metadata, audience-bound tokens, PKCE, and Client ID
+Metadata Documents for registration (Dynamic Client Registration is
+deprecated). There is still one user, and Parrot is still the only gate in
+front of Herdr's unauthenticated socket.
 
 ## Options considered
 
-- **Keep the static token** — simplest, but the Claude app may not be able to
-  send it.
-- **Static token and OAuth side by side** — every client works, but two auth
-  paths to secure and revoke.
+- **Keep the static token** — simplest, but not guaranteed on claude.ai.
+- **Static token and OAuth side by side** — two auth paths to secure and
+  revoke.
 - **External identity provider** — mature OAuth, but an outside account and
   dependency for one user.
-- **Built-in authorization server with one pre-registered client, sign-in
-  approved by a one-time code from the laptop's terminal** — standard for
-  clients, no outside dependency, a small surface because there is one client
-  and no accounts.
+- **Built-in authorization server with a pre-registered client** — needs
+  Anthropic's approval for claude.ai connectors.
+- **Built-in authorization server with CIMD clients, sign-in approved by a
+  one-time code from the laptop's terminal** — supported by default by Claude
+  clients, no outside dependency, a small surface because there are no
+  accounts.
 
 ## Decision
 
-Parrot runs its own minimal OAuth 2.1 authorization server and drops the
-static token. One client is pre-registered; its ID and hashed secret live in
-`credentials`, and only the Claude app's callback URLs may receive a code.
-`/authorize` never approves on its own: it asks for a single-use code, valid
-about 5 minutes, that `herdr-parrot auth code` prints on the laptop. Access
-tokens are short-lived, HMAC-signed and audience-bound, so they are never
-stored; refresh tokens are stored only as hashes and rotate on use.
-`herdr-parrot auth revoke` deletes the refresh tokens and rotates the signing
-key, which logs everyone out; it replaces `rotate-token`.
+In the second implementation iteration, Parrot runs its own minimal OAuth 2.1
+authorization server and drops the static token. Clients identify themselves
+with Client ID Metadata Documents, fetched over hardened outbound HTTPS from
+an allowlist of client hosts, and authenticate as public clients. `/authorize`
+never approves on its own: it asks for a single-use code, valid 5 minutes,
+that `herdr-parrot auth code` obtains from the running server. Access tokens
+are short-lived, HMAC-signed and bound to Parrot's configured public URL, so
+they are never stored; refresh tokens are stored only as hashes and rotate in
+families, with reuse revoking the family. `herdr-parrot auth revoke` deletes
+the refresh tokens and rotates the signing key, which logs everyone out.
 
 ## Consequences
 
-- The Claude app connects through standard MCP OAuth discovery.
-- Signing in needs physical access to the laptop's terminal, once per client
-  session lifetime (30-day refresh tokens).
-- Parrot now contains an authorization server; its endpoints are part of the
-  attack surface and are tested as such.
-- Clients other than the Claude app need their callback URL allowed first;
-  Claude Code's localhost callback is not yet allowed.
-- Revisit if more clients or users are needed (Client ID Metadata Documents),
+- The Claude app and Claude Code connect through standard MCP OAuth discovery,
+  with no secret to paste.
+- Signing in needs access to the laptop's terminal, about once per 30-day
+  refresh lifetime.
+- Parrot now contains an authorization server and an outbound HTTP client;
+  both are attack surface and are tested as such (SSRF limits included).
+- Moving from the first iteration means running `herdr-parrot init --force`
+  once.
+- Revisit if a Claude client stops supporting CIMD, if more users are needed,
   or if an external identity provider becomes worth its cost.

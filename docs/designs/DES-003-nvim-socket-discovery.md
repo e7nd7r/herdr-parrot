@@ -6,7 +6,7 @@ iteration: 1              # bumped on each re-approval before implementation
 author: Esteban Dorador
 tags: [design, herdr-parrot, neovim, process-inspection]
 priority: medium
-trackId: docs/tracker.md#epic-001-voice-control-for-herdr-agents
+trackId: docs/tracker.md#epic001-f9-tasks
 prd: PRD-001
 serves: [US-09]
 feature: EPIC001-F9
@@ -16,7 +16,7 @@ related_adrs: []
 related_designs: [DES-001]
 supersedes: []
 changelog:
-  - 2026-12-22 (v1): Initial draft, split out of DES-001 after review round 1
+  - 2026-12-22 (v1): Initial draft, split out of DES-001 after review round 1; revised in review round 2
 ---
 
 # DES-003: Neovim socket discovery — find the RPC socket of the Neovim in a pane
@@ -34,13 +34,16 @@ Parrot; an editor integration (for example launching nvim-mcp with
 1. For a pane running Neovim, return the path of a socket that Neovim itself
    reports in `serverlist()` (US-09 AC-1, AC-2).
 2. For a pane with no Neovim, return `None`, not an error (US-09 AC-3).
-3. Never block the Tokio runtime, and finish within a total time budget.
-4. Keep `unsafe` to one read in one macOS module, enforced by CI.
+3. Never block the Tokio runtime, and return to the caller within one
+   end-to-end time budget.
+4. Keep the main crate free of `unsafe`: `forbid(unsafe_code)` stays, and the
+   few `unsafe` macOS calls live in a small wrapper crate.
 
 ## Non-Goals
 
 - An MCP tool that uses the socket, and any change to nvim-mcp.
-- Windows (Neovim uses named pipes there).
+- Windows and other non-macOS, non-Linux targets (they build, and discovery
+  reports "not supported").
 - A name-based fallback (`nvim.<pid>.0` under `$TMPDIR` or
   `$XDG_RUNTIME_DIR`).
 
@@ -64,6 +67,13 @@ Verified on macOS with Neovim 0.13.0 and Herdr 0.7.5:
   `lsof -a -U -p <nvim>` on macOS lists two Unix sockets with the same path;
   on Linux, `/proc/net/unix` shows the same. The listening socket is the one
   in listen state.
+- The path the OS reports is the string passed to `bind`: `nvim --listen
+  foo.sock` shows up as the relative `foo.sock`.
+- `sysinfo` has no children query. Linux's `/proc/<pid>/task/<tid>/children`
+  needs `CONFIG_PROC_CHILDREN`, which some minimal and container kernels lack.
+- libproc 0.15.0's `pidcwd` returns "not implemented for macos"; the
+  process's working directory comes from `proc_pidinfo` with
+  `PROC_PIDVNODEPATHINFO` (in the `libc` crate).
 
 ---
 
@@ -83,7 +93,12 @@ ADR-003
 
 ### macOS socket paths through `lsof` instead of `libproc`
 > **DISCARDED**: zero `unsafe`, but one subprocess per lookup and parsing of
-> `lsof` output. The `unsafe` is one guarded read, fenced by a CI check.
+> `lsof` output.
+
+### `unsafe` in the main crate, lint `deny` plus a CI grep
+> **DISCARDED**: a grep misses `#[expect(unsafe_code)]` and attributes split
+> across lines, and `deny` can be overridden anywhere. A wrapper crate keeps
+> `forbid` in the main crate, which nothing can override.
 
 ---
 
@@ -91,31 +106,53 @@ ADR-003
 
 ```
 shell_pid (from pane.process_info)
-   │  spawn_blocking ───────────────────────────────────────────────┐
-   ▼                                                                │
-child_pids (per OS) → descendants → sysinfo: name + cmd, those PIDs │
-   ▼                                                                │
-candidates: nvim --embed, else nvim with no embed child; shallowest │
-   ▼                                                                │
-listening_sockets(pid) (per OS): listen state only, deduped        ─┘
-   ▼  async, under one total deadline
-connect with nvim-rs, call serverlist(), accept if the path is in it
+   │  ┌─ tokio::time::timeout(budget, …) end to end ───────────────────────┐
+   ▼  │                                                                    │
+spawn_blocking:                                                            │
+  child_pids (per OS, fallback to ppid scan on Linux) → descendants        │
+  sysinfo: name + cmd, those PIDs only                                     │
+  candidates: nvim --embed, else nvim with no embed child; shallowest first│
+  listening_sockets(pid) (per OS): listen state, absolute, deduped         │
+   ▼                                                                       │
+async: connect with nvim-rs, call serverlist(), accept if the path is in it│
+   └───────────────────────────────────────────────────────────────────────┘
+on timeout: the best candidate accepted so far, else None
 ```
 
-Trade-offs accepted: two OS implementations to maintain; one `unsafe` read on
-macOS; the crate lint moves from `forbid` to `deny`.
+Workspace layout: the main crate `herdr-parrot` (with `forbid(unsafe_code)`)
+and a macOS-only wrapper crate `herdr-parrot-macos` that turns libproc and
+`libc` calls into safe functions.
+
+Trade-offs accepted: two OS implementations to maintain; a second crate in
+the repository; on timeout the blocking thread finishes in the background.
 
 ---
 
 ## Components
 
-### `nvim` (module)
+### `nvim` (module, main crate)
 Discovery only. Takes a PID; knows nothing about MCP. Its caller gets the PID
 from Herdr through DES-001's `HerdrClient`.
 
-### Platform probe (`SocketFinder`, one implementation per OS)
-Answers two questions about a process: its child PIDs, and the Unix socket
-paths it is listening on.
+### Platform probe (`SocketFinder`, main crate, one implementation per OS)
+Answers questions about a process: its child PIDs, and the absolute Unix
+socket paths it is listening on. The macOS implementation calls
+`herdr-parrot-macos`; the Linux one reads `/proc`; any other target gets a
+finder that reports "not supported".
+
+### `herdr-parrot-macos` (workspace crate, macOS only)
+The only place with `unsafe`. Exposes three safe functions and knows nothing
+about `SocketFinder` or Neovim:
+
+```rust
+pub fn child_pids(pid: u32) -> io::Result<Vec<u32>>;
+pub fn listening_unix_sockets(pid: u32) -> io::Result<Vec<PathBuf>>; // as bound, may be relative
+pub fn cwd(pid: u32) -> io::Result<PathBuf>;
+```
+
+The whole crate is `#![cfg(target_os = "macos")]`, sets
+`#![deny(unsafe_op_in_unsafe_fn)]`, and every `unsafe` block carries a
+`SAFETY` comment.
 
 ### Validator
 Connects to a candidate path with `nvim-rs` and checks it against Neovim's own
@@ -131,13 +168,16 @@ Connects to a candidate path with `nvim-rs` and checks it against Neovim's own
 pub trait SocketFinder: Send + Sync + 'static {
     /// PIDs whose parent is `pid`.
     fn child_pids(&self, pid: u32) -> Result<Vec<u32>, DiscoveryError>;
-    /// Unix socket paths `pid` is listening on: listen state only,
-    /// deduplicated, abstract sockets excluded.
+    /// Unix socket paths `pid` is listening on: listen state only, relative
+    /// paths resolved against the process's working directory, deduplicated,
+    /// abstract sockets excluded.
     fn listening_sockets(&self, pid: u32) -> Result<Vec<PathBuf>, DiscoveryError>;
 }
 
-#[cfg(target_os = "macos")] pub struct MacSocketFinder;   // libproc
+#[cfg(target_os = "macos")] pub struct MacSocketFinder;   // calls herdr-parrot-macos
 #[cfg(target_os = "linux")] pub struct LinuxSocketFinder; // /proc
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub struct UnsupportedFinder;                             // every call: DiscoveryError::Unsupported
 
 /// The platform's finder.
 pub fn default_finder() -> impl SocketFinder;
@@ -146,7 +186,7 @@ pub fn default_finder() -> impl SocketFinder;
 pub async fn find_nvim_socket(
     shell_pid: u32,
     finder: Arc<impl SocketFinder>,
-    budget: Duration,              // total, default 800 ms
+    budget: Duration,              // end to end, default 800 ms
 ) -> Result<Option<PathBuf>, DiscoveryError>;
 
 #[derive(Debug, thiserror::Error)]
@@ -154,10 +194,16 @@ pub enum DiscoveryError {
     Os(String),                    // OS query failed for a reason other than permission
     Io(#[from] std::io::Error),
     Panicked,                      // the blocking task panicked (JoinError)
+    Unsupported,                   // no finder for this operating system
 }
 ```
 
 ### Discovery flow
+
+The whole flow runs inside one `tokio::time::timeout(budget, …)`, so the
+caller gets an answer within the budget even if the blocking part is slow
+(the blocking thread is not cancelled; it finishes in the background and its
+result is dropped).
 
 1. **Blocking part, in `tokio::task::spawn_blocking`** (the `JoinHandle` is
    awaited; a `JoinError` becomes `DiscoveryError::Panicked`):
@@ -173,14 +219,15 @@ pub enum DiscoveryError {
       (Neovim's `:terminal` running another), the outermost wins, which is the
       editor the user started in that pane.
    5. For each candidate, `listening_sockets(pid)`.
-2. **Async part, under one deadline** (`tokio::time::timeout(budget, …)`
-   around the whole validation, not per attempt): validate candidate paths
-   concurrently, in candidate order; connect with `nvim-rs`, call
-   `serverlist()`, accept a path only if it appears in the list (compared
-   after canonicalizing both). `v:servername` alone is not enough: it returns
-   only the first server, so a Neovim with two sockets would fail on the
-   second. The first accepted path in candidate order wins.
-3. Nothing accepted, or the budget ran out → `Ok(None)`.
+2. **Async part**: validate candidate paths concurrently, in candidate order;
+   connect with `nvim-rs`, call `serverlist()`, accept a path only if it
+   appears in the list (both sides canonicalized). `v:servername` alone is not
+   enough: it returns only the first server, so a Neovim with two sockets
+   would fail on the second. Accepted paths are recorded as they arrive.
+3. The first accepted path in candidate order wins once every
+   higher-priority candidate has answered or failed. If the budget runs out
+   first, the best candidate accepted so far is returned; if none was
+   accepted, `Ok(None)`.
 
 ### Edge cases
 
@@ -189,53 +236,72 @@ pub enum DiscoveryError {
 | No Neovim under the pane | `Ok(None)` |
 | Several Neovims under one pane | The shallowest candidate |
 | Stale socket file (Neovim crashed) | Connect fails, skipped |
+| Socket file unlinked while Neovim runs | Still listed with its old path; connect fails, skipped |
 | A client (nvim-mcp) connected to Neovim | Accepted sockets are filtered out; one path remains |
 | Neovim started with `--listen <path>` | Found: the finder reports `<path>` |
+| Neovim started with a relative `--listen foo.sock` | Resolved against the process's working directory |
+| Socket path containing spaces | Kept whole: the path is the rest of the `/proc/net/unix` line |
 | A plugin in Neovim listens on another Unix socket | Not in `serverlist()`, rejected |
+| Budget runs out with a lower-priority path already accepted | That path is returned |
 | Process of another user, or permission denied | Skipped |
+| Linux kernel without `/proc/<pid>/task/<tid>/children` | ppid scan of `/proc/*/stat` |
+| Not macOS or Linux | `DiscoveryError::Unsupported` |
 
 ### Platform finders
 
-- **macOS (`MacSocketFinder`, `src/nvim/macos.rs`)**:
-  - `child_pids`: `libproc::processes::listpids(ProcFilter::ByParentProcess { ppid })`.
-  - `listening_sockets`: `listpidinfo::<ListFDs>` lists the descriptors; keep
-    type `Socket`; read each with `pidfdinfo::<SocketFDInfo>`; keep
-    `soi_kind` Unix with `SO_ACCEPTCONN` set in `soi_options` (listen state);
-    read the bound path from `soi_proto.pri_un.unsi_addr.ua_sun`; keep
-    non-empty paths; dedupe.
-  - The union read of the path is the crate's only `unsafe`, guarded by the
-    `soi_kind` check, with a `SAFETY` comment, in the one module carrying
-    `#[allow(unsafe_code)]`.
-- **Linux (`LinuxSocketFinder`, `src/nvim/linux.rs`)**:
-  - `child_pids`: `/proc/<pid>/task/<tid>/children` for each thread.
+- **macOS (`MacSocketFinder`)**, through `herdr-parrot-macos`:
+  - `child_pids`: `libproc::processes::pids_by_type(ProcFilter::ByParentProcess { ppid })`.
+  - `listening_unix_sockets`: `libproc::proc_pid::listpidinfo::<libproc::file_info::ListFDs>`
+    lists the descriptors; keep `libproc::file_info::ProcFDType::Socket`; read
+    each with `libproc::file_info::pidfdinfo::<libproc::net_info::SocketFDInfo>`;
+    keep `libproc::net_info::SocketInfoKind::Un` with `SO_ACCEPTCONN` set in `soi_options` (listen
+    state); read the bound path from the union
+    `soi_proto.pri_un.unsi_addr.ua_sun` (`unsafe`, guarded by the kind
+    check); keep non-empty paths.
+  - `cwd`: `libc::proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, …)` into a
+    `libc::proc_vnodepathinfo` (`unsafe` FFI), reading `pvi_cdir`.
+  - `MacSocketFinder` resolves relative paths against `cwd` and dedupes.
+- **Linux (`LinuxSocketFinder`)**:
+  - `child_pids`: fast path `/proc/<pid>/task/<tid>/children` for each
+    thread. If that file does not exist (`ENOENT`, no `CONFIG_PROC_CHILDREN`),
+    fall back to scanning `/proc/*/stat` and keeping processes whose ppid
+    (field 4, read after the last `)` of the command name) is `pid`; this is
+    not an error.
   - `listening_sockets`: read the links in `/proc/<pid>/fd/`, keep
     `socket:[<inode>]`; look the inodes up in `/proc/net/unix`; keep rows in
     listen state (`St` = `01` and `Flags` with `__SO_ACCEPTCON`, `00010000`);
-    skip abstract sockets (path starting with `@`); dedupe by path.
+    the path is the rest of the line after the seventh field, taken whole
+    (it may contain spaces); skip abstract sockets (path starting with `@`);
+    resolve relative paths against `/proc/<pid>/cwd`; dedupe.
   - The `/proc/net/unix` parser is a pure function over the file's text.
 
-### `unsafe` guard
+### `unsafe` boundary
 
-`Cargo.toml` sets `unsafe_code = "deny"` (was `forbid`, which cannot be
-overridden per module). CI fails if `allow(unsafe_code)` appears anywhere
-except `src/nvim/macos.rs`:
-
-```sh
-! grep -rn 'allow(unsafe_code)' src --include='*.rs' | grep -v '^src/nvim/macos.rs:'
-```
+- The repository becomes a Cargo workspace: the root package `herdr-parrot`
+  and `crates/herdr-parrot-macos`.
+- The main crate keeps `unsafe_code = "forbid"` in `[lints.rust]` (and
+  `#![forbid(unsafe_code)]` at the top of `lib.rs` and `main.rs`). `forbid`
+  cannot be lifted by `allow` or `expect`, so any `unsafe` in the main crate
+  fails to compile on every platform; no grep is needed.
+- The main crate depends on `herdr-parrot-macos` only under
+  `[target.'cfg(target_os = "macos")'.dependencies]`.
+- Only the macOS CI job compiles the wrapper crate, so it stays a required
+  check.
 
 ---
 
 ## Dependencies
 
-Verified on crates.io on 2026-12-22. Added to DES-001's list; anything else is
-an escalation.
+Verified on crates.io on 2026-12-22 and 2026-12-23. Added to DES-001's list;
+anything else is an escalation.
 
-| Crate | Version | For |
-|-------|---------|-----|
-| `sysinfo` | 0.40.5 | name and command line of the descendant PIDs |
-| `libproc` | 0.15.0, under `[target.'cfg(target_os = "macos")'.dependencies]` | macOS children and socket listing |
-| `nvim-rs` | 0.10.0, feature `use_tokio` | msgpack-rpc client for `serverlist()`; it enables tokio's `full` feature set |
+| Crate | Version | In | For |
+|-------|---------|----|-----|
+| `sysinfo` | 0.40.5 | main | name and command line of the descendant PIDs |
+| `nvim-rs` | 0.10.0, feature `use_tokio` | main | msgpack-rpc client for `serverlist()`; it enables tokio's `full` feature set |
+| `herdr-parrot-macos` | path, workspace | main, macOS only | safe macOS process and socket queries |
+| `libproc` | 0.15.0 | `herdr-parrot-macos` | child PIDs, descriptor and socket listing |
+| `libc` | 0.2.192 | `herdr-parrot-macos` | `proc_pidinfo` with `PROC_PIDVNODEPATHINFO` for a process's cwd |
 
 ---
 
@@ -253,15 +319,20 @@ let socket = nvim::find_nvim_socket(shell_pid, Arc::new(nvim::default_finder()),
 ## File Structure
 
 ```
+Cargo.toml                    # [workspace] members = [".", "crates/herdr-parrot-macos"]
+crates/herdr-parrot-macos/
+  Cargo.toml
+  src/lib.rs                  # child_pids, listening_unix_sockets, cwd: the only unsafe
 src/nvim/
   mod.rs        # find_nvim_socket, SocketFinder, DiscoveryError, default_finder
   tree.rs       # descendant walk and candidate ordering (pure, over a PID table)
-  validate.rs   # serverlist() check under the deadline
-  macos.rs      # MacSocketFinder, the one unsafe module
-  linux.rs      # LinuxSocketFinder, /proc/net/unix parser
+  validate.rs   # serverlist() check, best candidate on timeout
+  macos.rs      # MacSocketFinder over herdr-parrot-macos
+  linux.rs      # LinuxSocketFinder, /proc/net/unix and /proc/*/stat parsers
+  other.rs      # UnsupportedFinder
 tests/
   nvim_discovery.rs           # #[ignore]: spawns real Neovims
-  fixtures/proc_net_unix.txt  # listener, accepted connections, abstract socket
+  fixtures/proc_net_unix.txt  # listener, accepted connections, abstract, spaces, relative, unlinked
 ```
 
 ---
@@ -273,34 +344,50 @@ tests/
 - **Serves**: PRD-001/US-09
 - **Depends on**: EPIC001-F1 (the Herdr client supplies `shell_pid`).
 - **Acceptance**:
-  - [ ] With Neovim on its default socket, and with `--listen <path>`,
-    `find_nvim_socket` returns a path that is in that Neovim's `serverlist()`.
+  - [ ] With Neovim on its default socket, with `--listen <absolute path>` and
+    with `--listen <relative path>`, `find_nvim_socket` returns a path that is
+    in that Neovim's `serverlist()`.
   - [ ] With a client connected to Neovim, the same single path is returned.
   - [ ] With no Neovim under the PID, it returns `None`.
-  - [ ] The blocking walk runs in `spawn_blocking`; the call returns within
-    its budget even when a candidate socket never answers.
-  - [ ] CI on Linux and macOS builds, lints and tests the module; the
-    `unsafe` grep passes.
+  - [ ] The call returns within its end-to-end budget even when the walk is
+    slow or a candidate socket never answers, returning the best accepted
+    candidate if there is one.
+  - [ ] CI on Linux and macOS builds, lints and tests both crates; the main
+    crate compiles with `forbid(unsafe_code)`.
 
 ### Tasks
 
-#### T1: Platform finders
-- **What it delivers**: `SocketFinder` with `MacSocketFinder` and
-  `LinuxSocketFinder`, and the CI `unsafe` guard.
-- **Design sections**: Contracts → Platform finders, `unsafe` guard.
-- **Acceptance**: unit tests parse the `/proc/net/unix` fixture (listen rows
-  kept, accepted and abstract rows dropped, paths deduped); on each OS a test
-  binds a listener, connects a client, and gets exactly one path back.
+#### T1: Workspace and macOS wrapper crate
+- **What it delivers**: the Cargo workspace and `herdr-parrot-macos` with
+  `child_pids`, `listening_unix_sockets` and `cwd`.
+- **Design sections**: Components → `herdr-parrot-macos`; Contracts →
+  Platform finders, `unsafe` boundary.
+- **Acceptance**: on macOS, a test binds a listener in a temporary folder,
+  connects a client, and gets exactly one path back; `cwd` of the test process
+  equals `std::env::current_dir()`; `child_pids` of the test process includes
+  a spawned child.
 
-#### T2: Walk, candidates and validation
+#### T2: Platform finders
+- **What it delivers**: `SocketFinder` with `MacSocketFinder`,
+  `LinuxSocketFinder` and `UnsupportedFinder`.
+- **Design sections**: Contracts → Platform finders.
+- **Acceptance**: unit tests parse the `/proc/net/unix` fixture (listen rows
+  kept; accepted and abstract rows dropped; a path with spaces kept whole; a
+  relative path resolved; duplicates removed) and the `/proc/*/stat` ppid
+  fallback (including a command name containing `)`); on each OS a test binds
+  a listener, connects a client, and gets exactly one absolute path back.
+
+#### T3: Walk, candidates and validation
 - **What it delivers**: the descendant walk, candidate ordering,
-  `serverlist()` validation under the budget, and `find_nvim_socket`.
+  `serverlist()` validation under the end-to-end budget, and
+  `find_nvim_socket`.
 - **Design sections**: Contracts → Discovery flow, Edge cases.
 - **Acceptance**: unit tests on a synthetic PID table cover embed over plain
   and shallowest first; an `#[ignore]` integration test spawns
-  `nvim --headless --listen <tmp>` and a default-socket Neovim with a client
-  attached and finds each; a socket that never answers does not exceed the
-  budget.
+  `nvim --headless --listen <tmp>`, a relative `--listen`, and a
+  default-socket Neovim with a client attached, and finds each; a socket that
+  never answers does not exceed the budget, and an already accepted
+  lower-priority path is returned on timeout.
 
 ---
 
@@ -311,11 +398,16 @@ tests/
 | How is the socket found? | Ask the OS which Unix sockets the Neovim server process listens on | Works with default and `--listen` sockets; Neovim and nvim-mcp stay unaware of Herdr. → ADR-003 |
 | Name-based fallback? | None | Misses `--listen` sockets; validation handles stale files. |
 | Which sockets count? | Listen state only, deduped, no abstract sockets | Accepted connections carry the listener's path. |
+| Relative socket paths? | Resolved against the process's working directory | The OS reports the string passed to `bind`. |
 | How is a candidate validated? | Its path is in `serverlist()`, via `nvim-rs` 0.10.0 | `v:servername` returns only the first server. |
-| Time limit? | One total budget (800 ms default) over all validation | Per-attempt limits add up past NFR-02. |
+| Time limit? | One end-to-end budget (800 ms default) around the blocking walk and validation | Bounds the caller; per-attempt limits add up past NFR-02. |
+| What on timeout? | The best candidate accepted so far, else `None` | Throwing away an accepted answer helps nobody. |
 | Blocking work? | `spawn_blocking`, JoinError mapped to an error | The process walk and `/proc` reads block. |
 | How narrow is the process refresh? | Only the descendants of `shell_pid` | A full scan costs tens of ms. sysinfo has no children query, so the platform probe adds `child_pids`. |
-| `unsafe` on macOS? | One guarded union read in `src/nvim/macos.rs`; lint `deny` plus a CI grep | A separate crate is overkill for one read; `lsof` costs a subprocess per lookup. |
+| Linux without `children`? | Fall back to a `/proc/*/stat` ppid scan | `CONFIG_PROC_CHILDREN` is common but not guaranteed. |
+| Where does `unsafe` live? | Only in the `herdr-parrot-macos` workspace crate; the main crate keeps `forbid` | `forbid` cannot be overridden; a grep has gaps. |
+| macOS working directory? | `libc::proc_pidinfo` with `PROC_PIDVNODEPATHINFO` | libproc 0.15.0's `pidcwd` is not implemented on macOS. |
+| Other operating systems? | `UnsupportedFinder` returns `DiscoveryError::Unsupported` | The crate still builds everywhere; discovery fails clearly. |
 | Several Neovims in one pane? | The shallowest | The editor the user started, not one inside its `:terminal`. |
 
 ---
@@ -323,9 +415,10 @@ tests/
 ## References
 
 - [libproc 0.15.0](https://docs.rs/libproc/0.15.0)
+- [libc: proc_pidinfo on Apple targets](https://docs.rs/libc/0.2.192)
 - [sysinfo 0.40.5](https://docs.rs/sysinfo/0.40.5)
 - [nvim-rs 0.10.0](https://docs.rs/nvim-rs/0.10.0)
-- [proc(5): /proc/net/unix](https://man7.org/linux/man-pages/man5/proc.5.html)
+- [proc(5): /proc/net/unix, /proc/pid/stat, children](https://man7.org/linux/man-pages/man5/proc.5.html)
 
 ## Related Documents
 
