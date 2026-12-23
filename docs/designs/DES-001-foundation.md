@@ -19,7 +19,8 @@ changelog:
   - 2026-12-14 (v1): Initial draft; revised in review round 1 (Neovim discovery split out to DES-003, OAuth to DES-002) and round 2 (host and Origin guard, public_url, log filters, ssh-style permission rule)
   - 2026-12-23 (v1): Note that F8 retires `credentials`
   - 2026-12-23 (v1): Changes found while implementing, agreed with the owner: an error reply with an empty id is `Remote`; side-effect tools report "sent, but no confirmation yet" for any unconfirmed Herdr call, not only at the tool deadline; `O_NOFOLLOW` dropped as redundant with `create_new`; gitleaks named as the CI secret scan
-  - 2026-12-23 (v1): Recorded as built: `HerdrClient::command` marks calls that change something, `public_url` may carry a port, two more settings in the default `config.toml`, and the file structure
+  - 2026-12-23 (v1): Additions made while implementing, approved by the owner: `command` for requests that change something; a port allowed in `public_url`; `allowed_hosts` entries validated at startup; `tool_deadline_secs` and `herdr_max_reply_mb` written to the default `config.toml`; `src/logging.rs` and `src/http/guard.rs`
+  - 2026-12-23 (v1): From the PR review: `command` lives on `ToolHerdr`, which only `ToolRunner::run` hands out (`src/mcp/tool.rs`); `serve` refuses limits of zero; a failed folder sync after the rename is a warning
 ---
 
 # DES-001: Foundation — an authenticated remote MCP endpoint in front of Herdr
@@ -210,8 +211,9 @@ tool router. In this feature, one tool: `parrot_status`. Every tool runs inside
 `tokio::time::timeout` with the configured deadline (default 10 s), on top of
 the 3 s limit on each Herdr call, so a voice reply never stalls for long. A
 tool that legitimately runs longer (for example a future "wait for the agent
-to finish") declares its own, longer deadline. Each tool also declares
-whether it has side effects (`agent.prompt`, `pane.send_input`, …): when such
+to finish") declares its own, longer deadline. A tool
+declares its side effects by sending them with `command` (`agent.prompt`,
+`pane.send_input`, …): when such
 a tool hits its deadline after its write may have reached Herdr, or its Herdr
 call ends in `Timeout`, `Io` or `Malformed` after the write started, it reports
 "sent, but no confirmation yet" rather than a failure, so the user does not
@@ -303,15 +305,20 @@ Every write to `credentials` is atomic:
    nothing but a `libc` dependency);
 2. write, then `fsync` the file;
 3. `rename` it over `credentials`;
-4. `fsync` the folder, so the rename survives a crash;
-5. on any error, remove the temporary file.
+4. `fsync` the folder, so the rename survives a crash; a failure here is only a
+   warning, because the old token is already gone and the new one must still be
+   printed;
+5. on any error before the rename completes, remove the temporary file.
  A reader therefore sees the old token or the new one,
 never a partial file, and the file never exists with looser permissions.
 
 `serve` refuses to start, with a one-line message, when `credentials` is
 missing or holds an empty token, `credentials` is readable or writable by
-group or others, the folder is not 0700, or `listen` is not a loopback
-address. This is ssh's rule for private keys: loose permissions are an error,
+group or others, the folder is not 0700, `listen` is not a loopback
+address, `public_url` is not https with only a host and an optional port, an
+`allowed_hosts` entry has a scheme, port or path (it could never match), or
+`tool_deadline_secs` or `herdr_max_reply_mb` is 0 (every tool call would fail
+while the server looked healthy). This is ssh's rule for private keys: loose permissions are an error,
 not a warning. While
 running, an empty or unreadable `credentials` rejects every request.
 
@@ -331,13 +338,6 @@ impl HerdrClient {
 
     /// One request on a fresh connection. No ping, no version check.
     pub async fn call<P: Serialize, R: DeserializeOwned>(
-        &self, method: &str, params: P,
-    ) -> Result<R, HerdrError>;
-
-    /// Like `call`, for a method that changes something in Herdr. Remembers
-    /// that the write started, so the tool can answer "sent, but no
-    /// confirmation yet"; a failed lookup before it is still a plain error.
-    pub async fn command<P: Serialize, R: DeserializeOwned>(
         &self, method: &str, params: P,
     ) -> Result<R, HerdrError>;
 
@@ -371,6 +371,33 @@ must match or the reply is `Malformed`, with one exception: an `error` reply
 whose `id` is `""` is `Remote`, because Herdr answers that way when it cannot
 parse a request (unknown method, missing parameter). Every call uses its own connection,
 so a late reply can never be read as another request's answer.
+
+Tools do not hold a `HerdrClient`. A handler keeps a `ToolRunner`, whose `run`
+applies the deadline, logs the outcome and gives the tool's body a `ToolHerdr`:
+
+```rust
+impl ToolRunner {
+    pub fn new(herdr: HerdrClient, deadline: Duration) -> Self;
+    pub async fn run<F>(&self, name: &'static str, body: impl FnOnce(ToolHerdr) -> F)
+        -> CallToolResult
+    where F: Future<Output = Result<String, HerdrError>>;
+}
+
+/// Created only by `ToolRunner::run`, once per run.
+impl ToolHerdr {
+    pub async fn ping(&self) -> Result<HerdrInfo, HerdrError>;
+    /// A read-only request.
+    pub async fn call<P, R>(&self, method: &str, params: P) -> Result<R, HerdrError>;
+    /// A request that changes something. Remembers that the write started.
+    pub async fn command<P, R>(&self, method: &str, params: P) -> Result<R, HerdrError>;
+}
+```
+
+`command` is separate from `call` because a tool with side effects may look
+something up first: if only that lookup hangs, nothing was sent and "I sent it"
+would be false. It exists only on `ToolHerdr` so that no command can go out
+untracked, be reported as failed, and be sent twice. A changing request sent
+with `call` by mistake is not caught by the types; reviews must watch for it.
 
 ### Spoken errors
 
@@ -524,6 +551,7 @@ src/
   mcp/
     mod.rs           # Parrot handler, identity, instructions
     status.rs        # parrot_status
+    tool.rs          # ToolRunner, ToolHerdr: deadline, outcome, wording
 tests/
   support/           # scripted fake Herdr, throwaway home folder, bare HTTP client
   config.rs
@@ -644,6 +672,11 @@ docs/
 | Stateful or stateless? | Stateless: `legacy_session_mode = false`, set explicitly | No feature needs server-initiated messages, and stateless survives restarts. Revisit for push notifications. |
 | How long may a tool run? | `tokio::time::timeout` per tool, 10 s default, configurable; long-running tools set their own; 3 s per Herdr call stays | Several Herdr calls in one tool could otherwise add up to a long silence. |
 | A side-effect tool gets no confirmation (tool deadline, or `Timeout`, `Io`, `Malformed` after the write started)? | Report "sent, but no confirmation yet", not a failure | The write may already be in Herdr; a failure would invite a duplicate retry. The 3 s call limit fires before the 10 s deadline, so both need the rule. |
+| How does a tool mark a side effect? | It sends it with `ToolHerdr::command`; everything else uses `call` | Marking the whole tool would claim "I sent it" when only a lookup before the command had hung. Only `ToolRunner::run` hands out a `ToolHerdr`, so tracking cannot be bypassed. |
+| May `public_url` have a port? | Yes; still no path, query, fragment or user | Tailscale Funnel also serves on 8443 and 10000. The host guard ignores ports. |
+| Are `allowed_hosts` entries validated? | Yes: plain hostnames only, else `serve` refuses to start | An entry with a scheme, port or path could never match, which looks like a broken tunnel. |
+| Which settings does the default `config.toml` list? | All of them, `tool_deadline_secs` and `herdr_max_reply_mb` included; 0 is refused for both | The user can see and change every limit without reading the code; 0 would fail every tool call. |
+| Where do the log filters and the host guard live? | `src/logging.rs` and `src/http/guard.rs` | Each is a security control of its own. Apart from the auth layer, they stay unchanged when OAuth replaces it. |
 | An error reply with an empty `id`? | `Remote`; every other id mismatch is `Malformed` | Herdr 0.7.5 sends `""` when it cannot parse a request; with one connection per call the reply can only be ours. |
 | What scans for secrets in CI? | gitleaks 8.30.1 binary with a pinned SHA-256, full history | No third-party action, and no permission beyond `contents: read`. |
 | What does `serve` warn about at startup? | No `public_url` and empty `allowed_hosts` | Otherwise every tunneled request fails the host guard, which looks like a broken tunnel. |
