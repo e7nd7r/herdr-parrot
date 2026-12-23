@@ -8,6 +8,7 @@ pub mod http;
 pub mod logging;
 pub mod mcp;
 pub mod nvim;
+pub mod oauth;
 pub mod speech;
 
 pub use mcp::Parrot;
