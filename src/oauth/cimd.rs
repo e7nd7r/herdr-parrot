@@ -23,8 +23,8 @@ use serde::Deserialize;
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_BODY: usize = 64 * 1024;
-const DEFAULT_TTL: Duration = Duration::from_secs(3600);
-const MAX_TTL: Duration = Duration::from_secs(24 * 3600);
+const DEFAULT_TTL: Duration = Duration::from_hours(1);
+const MAX_TTL: Duration = Duration::from_hours(24);
 
 /// The parts of a client's metadata document that are used.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
