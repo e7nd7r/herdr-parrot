@@ -18,6 +18,7 @@ supersedes: []
 changelog:
   - 2026-12-14 (v1): Initial draft; revised in review round 1 (Neovim discovery split out to DES-003, OAuth to DES-002) and round 2 (host and Origin guard, public_url, log filters, ssh-style permission rule)
   - 2026-12-23 (v1): Note that F8 retires `credentials`
+  - 2026-12-23 (v1): Changes found while implementing, agreed with the owner: an error reply with an empty id is `Remote`; side-effect tools report "sent, but no confirmation yet" for any unconfirmed Herdr call, not only at the tool deadline; `O_NOFOLLOW` dropped as redundant with `create_new`; gitleaks named as the CI secret scan
 ---
 
 # DES-001: Foundation — an authenticated remote MCP endpoint in front of Herdr
@@ -210,9 +211,13 @@ the 3 s limit on each Herdr call, so a voice reply never stalls for long. A
 tool that legitimately runs longer (for example a future "wait for the agent
 to finish") declares its own, longer deadline. Each tool also declares
 whether it has side effects (`agent.prompt`, `pane.send_input`, …): when such
-a tool hits its deadline after its write may have reached Herdr, it reports
+a tool hits its deadline after its write may have reached Herdr, or its Herdr
+call ends in `Timeout`, `Io` or `Malformed` after the write started, it reports
 "sent, but no confirmation yet" rather than a failure, so the user does not
-retry and send the same prompt twice. Read-only tools keep the generic
+retry and send the same prompt twice. The per-call limit (3 s) normally fires
+before the tool deadline (10 s), so covering the deadline alone would miss the
+common case. `NotRunning` and `Remote` stay errors: nothing was sent, or Herdr
+said no. Read-only tools keep the generic
 timeout sentence.
 
 ### `speech`
@@ -285,8 +290,10 @@ F8 (DES-002) retires `credentials`: OAuth state moves to `signing.key` and
 Every write to `credentials` is atomic:
 
 1. open a temporary file with a random name in the same folder, with
-   `create_new(true)`, `mode(0o600)` and `O_NOFOLLOW` (`OpenOptionsExt`), so it
-   never exists with looser permissions and never follows a planted link;
+   `create_new(true)` and `mode(0o600)` (`OpenOptionsExt`), so it never exists
+   with looser permissions and never follows a planted link (exclusive creation
+   fails on an existing symlink, even a dangling one, so `O_NOFOLLOW` would add
+   nothing but a `libc` dependency);
 2. write, then `fsync` the file;
 3. `rename` it over `credentials`;
 4. `fsync` the folder, so the rename survives a crash;
@@ -346,7 +353,9 @@ Wire format (unchanged from Herdr): request
 `{"id":"<n>","method":"…","params":{…}}\n`, reply one line with either
 `result` or `error: {code, message}`, then Herdr closes the connection.
 `<n>` comes from an `AtomicU64` counter in `HerdrClient`; the reply's `id`
-must match or the reply is `Malformed`. Every call uses its own connection,
+must match or the reply is `Malformed`, with one exception: an `error` reply
+whose `id` is `""` is `Remote`, because Herdr answers that way when it cannot
+parse a request (unknown method, missing parameter). Every call uses its own connection,
 so a late reply can never be read as another request's answer.
 
 ### Spoken errors
@@ -362,7 +371,7 @@ pub trait Spoken { fn spoken(&self) -> String; }
 | `UnsupportedProtocol { found }` | "This Herdr is too old; Parrot needs protocol 17 or newer and found {found}." |
 | `Io(_)` | "Parrot couldn't talk to Herdr." (details go to the log only) |
 | tool deadline reached, read-only tool | "That took too long, so I stopped waiting." |
-| tool deadline reached, side-effect tool, write may have gone out | "I sent it, but I don't have a confirmation yet." (not marked `isError`) |
+| side-effect tool, write may have gone out, then tool deadline, `Timeout`, `Io` or `Malformed` | "I sent it, but I don't have a confirmation yet." (not marked `isError`) |
 | `Remote { .. }` | "Herdr refused that request." (details go to the log only) |
 | `Malformed(_)` | "Herdr sent an answer Parrot couldn't read." (details go to the log only) |
 
@@ -587,7 +596,9 @@ docs/
 
 #### T5: Deployment guide and walking-skeleton demo
 - **What it delivers**: `docs/deploy.md` (init, serve, a tunnel example,
-  client setup, rotation) and a secret scan in CI.
+  client setup, rotation) and a secret scan in CI: the gitleaks 8.30.1 Linux
+  binary, checked against a SHA-256 pinned in the workflow, over the full git
+  history (`fetch-depth: 0`).
 - **Design sections**: Usage Examples; Feature → Acceptance.
 - **Acceptance**: following the guide, `parrot_status` works from Claude Code,
   the Claude app and voice mode; p95 latency through the tunnel is recorded
@@ -614,7 +625,9 @@ docs/
 | Streaming or JSON responses? | JSON (`json_response`) | Tools are request–response; avoids tunnels' uneven streaming support. |
 | Stateful or stateless? | Stateless: `legacy_session_mode = false`, set explicitly | No feature needs server-initiated messages, and stateless survives restarts. Revisit for push notifications. |
 | How long may a tool run? | `tokio::time::timeout` per tool, 10 s default, configurable; long-running tools set their own; 3 s per Herdr call stays | Several Herdr calls in one tool could otherwise add up to a long silence. |
-| A side-effect tool hits its deadline? | Report "sent, but no confirmation yet", not a failure | The write may already be in Herdr; a failure would invite a duplicate retry. |
+| A side-effect tool gets no confirmation (tool deadline, or `Timeout`, `Io`, `Malformed` after the write started)? | Report "sent, but no confirmation yet", not a failure | The write may already be in Herdr; a failure would invite a duplicate retry. The 3 s call limit fires before the 10 s deadline, so both need the rule. |
+| An error reply with an empty `id`? | `Remote`; every other id mismatch is `Malformed` | Herdr 0.7.5 sends `""` when it cannot parse a request; with one connection per call the reply can only be ours. |
+| What scans for secrets in CI? | gitleaks 8.30.1 binary with a pinned SHA-256, full history | No third-party action, and no permission beyond `contents: read`. |
 | What does `serve` warn about at startup? | No `public_url` and empty `allowed_hosts` | Otherwise every tunneled request fails the host guard, which looks like a broken tunnel. |
 | Loose permissions on `credentials`? | Refuse to start (like ssh); no per-request mode check | One rule; a secret readable by others is an error, and the check is not repeated on the hot path. |
 | How is `credentials` read per request? | `tokio::fs` | No blocking file I/O on the async runtime. |
