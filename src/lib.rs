@@ -1,7 +1,13 @@
 //! Model Context Protocol server for Herdr.
 #![forbid(unsafe_code)]
 
+pub mod cli;
+pub mod config;
+pub mod herdr;
+pub mod http;
+pub mod logging;
+pub mod mcp;
 pub mod nvim;
-pub mod server;
+pub mod speech;
 
-pub use server::Parrot;
+pub use mcp::Parrot;

@@ -1,27 +1,20 @@
-//! Binary entry point: serves the Herdr MCP server over stdio.
+//! Binary entry point.
 #![forbid(unsafe_code)]
 
-use anyhow::Result;
-use herdr_parrot::Parrot;
-use rmcp::{ServiceExt, transport::stdio};
-use tracing_subscriber::{EnvFilter, filter::LevelFilter};
+use std::process::ExitCode;
+
+use clap::Parser;
+use herdr_parrot::{cli::Cli, logging};
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    // With RUST_LOG unset, EnvFilter alone would show errors only; default to
-    // info so normal operation is visible.
-    let filter = EnvFilter::builder()
-        .with_default_directive(LevelFilter::INFO.into())
-        .from_env_lossy();
-
-    // stdout carries the MCP protocol stream, so logs must go to stderr.
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .init();
-
-    let service = Parrot.serve(stdio()).await?;
-    service.waiting().await?;
-    Ok(())
+async fn main() -> ExitCode {
+    logging::init();
+    match Cli::parse().run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            // `{:#}` keeps the whole chain of causes on one line.
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
 }

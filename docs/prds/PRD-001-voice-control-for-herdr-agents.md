@@ -15,6 +15,7 @@ changelog:
   - 2026-12-23: US-08 AC-1 covers sign-in with only the URL (CIMD) and Claude Code; US-05 and NFR-01 traced to DES-002 as well
   - 2026-12-23: In design: DES-001, DES-002 and DES-003 approved; US-01..US-04, US-06, US-07 and NFR-03 still open
   - 2026-12-23: US-09 traced to EPIC001-F9 tasks T1 to T3; a relative `--listen` path followed by `:cd` is a known limitation (DES-003)
+  - 2026-12-23: EPIC001-F1 in progress: US-05 AC-3, NFR-01 and NFR-02 (diagnostic call) built under DES-001; verdicts wait for the demo through the tunnel
 ---
 
 # PRD-001: Voice control for Herdr agents
