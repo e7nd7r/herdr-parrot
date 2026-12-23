@@ -17,6 +17,7 @@ related_designs: [DES-001]
 supersedes: []
 changelog:
   - 2026-12-22 (v1): Initial draft from review round 1 of DES-001; revised in review round 2 (CIMD instead of a pre-registered client, loopback redirects, public_url, single writer, refresh families); final pass (Claude Code's CIMD confirmed, redirect host and loopback warning on the consent page)
+  - 2026-12-23 (v1): OAuth state split by content: `signing.key` and `tokens.json` replace `credentials`, lock renamed `state.lock`
 ---
 
 # DES-002: OAuth — sign in Claude clients with a one-time code
@@ -85,8 +86,9 @@ signed, and refresh tokens are hashed and rotate in families.
     both.
 - rmcp's `simple_auth_streamhttp` example only checks a token; the OAuth
   routes are ours to build on axum.
-- DES-001 provides `credentials` (0600, atomic writes), the host guard,
-  `public_url` and `tokio::fs` reads.
+- DES-001 provides the 0700 config folder, 0600 atomic writes, the
+  ssh-style permission check, the host guard, `public_url` and `tokio::fs`
+  reads. Its `credentials` file holds the static token, which F8 retires.
 
 ---
 
@@ -146,23 +148,26 @@ The `/mcp` middleware now verifies access tokens instead of comparing a static
 token. A missing, malformed, oversized, expired, wrongly signed, wrong-issuer
 or wrong-audience token gets `401` with
 `WWW-Authenticate: Bearer resource_metadata="<public_url>/.well-known/oauth-protected-resource/mcp"`.
-It reads the signing key from `credentials` on each request with `tokio::fs`,
-so a rotated key takes effect at once; an empty or unreadable `credentials`
-rejects every request.
+It reads `signing.key` on each request with `tokio::fs`, so a rotated key
+takes effect at once; an empty, malformed or unreadable `signing.key` rejects
+every request.
 
 ### `control` (new)
 A local-only Unix socket, `~/.config/herdr-parrot/control.sock` (0600, inside
 the 0700 folder), on which a running `serve` accepts two commands from the
 CLI: `sign-in-code` and `revoke`. It makes `serve` the single writer of
-`credentials` while it runs.
+`signing.key` and `tokens.json` while it runs.
 
 ### `cli` (changed)
-- `init` creates `credentials` with a signing key; `init --force` rewrites an
-  existing one (used to move from the static-token format).
+- `init` creates `signing.key` (a new random key) and an empty `tokens.json`,
+  and refuses if either exists. `init --force` writes both fresh and deletes a
+  leftover `credentials`, so an old static token does not linger on disk
+  (the one-time move from the first iteration).
 - `auth code` asks the running `serve` for a sign-in code over `control.sock`
   and prints it; without a running `serve` it says to start it.
-- `auth revoke` asks the running `serve` to revoke; without a running `serve`
-  it takes the lock and rewrites `credentials` itself.
+- `auth revoke` empties `tokens.json` and rotates `signing.key`. It asks the
+  running `serve` to do it over `control.sock`; without a running `serve` it
+  takes `state.lock` and writes both files itself.
 - `rotate-token` is removed.
 
 ---
@@ -181,37 +186,54 @@ pub oauth_client_hosts: Vec<String>,   // default ["claude.ai", "claude.com"]: a
 header. `serve` refuses to start without a valid `public_url`. The URL entered
 in the Claude connector must be `<public_url>/mcp`.
 
-### `credentials`
+### State files: `signing.key` and `tokens.json`
 
-```toml
-# ~/.config/herdr-parrot/credentials — 0600, written atomically (DES-001)
-signing_key = "<64 hex: 32 random bytes>"     # HMAC-SHA256 key for access tokens
+With CIMD there are no client credentials, so OAuth state is split by what it
+holds. Both files live in `~/.config/herdr-parrot/` (0700), are 0600, and are
+written with DES-001's atomic write.
 
-[[refresh_tokens]]
-sha256 = "<64 hex>"
-family = "<32 hex>"                           # one family per authorization-code grant
-client_id = "https://claude.ai/…"             # the CIMD URL it was issued to
-expires_at = 1800592000                       # Unix seconds; 30 days after issue
-rotated = false                               # true once exchanged; kept until expiry for reuse detection
+```
+# ~/.config/herdr-parrot/signing.key — HMAC-SHA256 key for access tokens
+<64 hex: 32 random bytes>
 ```
 
-No client secrets and no sign-in code live here: CIMD clients are public, and
-the sign-in code exists only in `serve`'s memory.
+Changes only on `init` and on `auth revoke` (which rotates it).
+
+```json
+// ~/.config/herdr-parrot/tokens.json — refresh-token state
+{"refresh_tokens": [
+  {"sha256": "<64 hex>",
+   "family": "<32 hex>",               // one family per authorization-code grant
+   "client_id": "https://claude.ai/…", // the CIMD URL it was issued to
+   "expires_at": 1800592000,           // Unix seconds; 30 days after issue
+   "rotated": false}                   // true once exchanged; kept until expiry for reuse detection
+]}
+```
+
+Changes on every refresh rotation, family revocation, revoke and startup
+prune. No client secrets and no sign-in code are stored anywhere: CIMD
+clients are public, and the sign-in code exists only in `serve`'s memory.
 
 **Single writer.** While `serve` runs it holds an exclusive lock on
-`credentials.lock` (`std::fs::File::try_lock`, stable since Rust 1.89) for its
-whole lifetime, and serializes every read-modify-write of `credentials`
-(refresh rotation, family revocation, `revoke`) behind one
-`tokio::sync::Mutex`. CLI commands that change state try the lock: if `serve`
-holds it they go through `control.sock`; if not, they hold the lock while
-rewriting the file. Two writers never interleave, so a revoke cannot be undone
+`state.lock` (`std::fs::File::try_lock`, stable since Rust 1.89) for its
+whole lifetime, and serializes every read-modify-write of `tokens.json`
+(refresh rotation, family revocation, prune) and the key rotation in
+`revoke` behind one `tokio::sync::Mutex`. CLI commands that change state try
+the lock: if `serve` holds it they go through `control.sock`; if not, they
+hold the lock while writing the files. Two writers never interleave, so a revoke cannot be undone
 by a concurrent refresh.
 
-**Startup.** `serve` prunes expired `refresh_tokens` before it starts
-listening. It refuses to start, naming the fix, when `credentials` has no
-`signing_key` or is in the static-token format (a `token` key and no
-`signing_key`): "run `herdr-parrot init --force`". Nothing reads a `token`
-key any more, so a leftover static token can never authenticate.
+**Startup.** `serve` refuses to start, naming the fix, when:
+- `signing.key` or `tokens.json` is missing or malformed: "run
+  `herdr-parrot init`";
+- either file is readable or writable by group or others, or the folder is
+  not 0700 (DES-001's ssh-style rule);
+- a `credentials` file from the first iteration is still there: "run
+  `herdr-parrot init --force`".
+
+Then it prunes expired entries from `tokens.json` and starts listening.
+Nothing reads `credentials` or a static `token` any more, so a leftover
+static token can never authenticate.
 
 ### Discovery
 
@@ -308,7 +330,7 @@ refresh token. Every response carries `Cache-Control: no-store`.
   `code_verifier` of 43–128 characters from `[A-Za-z0-9-._~]`, whose S256 must
   equal the stored challenge. Issues a new family.
 - `grant_type=refresh_token`: requires `refresh_token`, `client_id` and
-  `resource`. Under the `credentials` lock: an unexpired, unrotated entry is
+  `resource`. Under `state.lock` and the mutex: an unexpired, unrotated entry is
   marked `rotated` and a new entry in the same family is added (one atomic
   write); an entry that is **already rotated** means the token was reused,
   so the **whole family is deleted** and the request fails with
@@ -364,14 +386,14 @@ anything else is an escalation.
 ## Usage Examples
 
 ```sh
-herdr-parrot init                 # creates credentials with a signing key
+herdr-parrot init                 # creates signing.key and an empty tokens.json
 # config.toml: public_url = "https://laptop.example.ts.net"
 herdr-parrot serve
 # Claude app: Settings → Connectors → Add custom connector → URL https://laptop.example.ts.net/mcp
 # Claude Code: claude mcp add --transport http herdr-parrot https://laptop.example.ts.net/mcp
 herdr-parrot auth code            # when the sign-in page asks: prints e.g. K7Q2-M9XD
 herdr-parrot auth revoke          # lost phone: every client must sign in again
-herdr-parrot init --force         # once, when moving from the static-token iteration
+herdr-parrot init --force         # once, when moving from the static-token iteration: deletes credentials
 ```
 
 ---
@@ -387,6 +409,7 @@ src/oauth/
   authorize.rs  # page, sign-in code, rate limit, authorization codes
   token.rs      # both grants, refresh families
   access.rs     # access-token sign and verify
+  state.rs      # signing.key and tokens.json: load, atomic write, state.lock, startup checks
 src/control.rs  # control.sock server and client
 tests/
   oauth_flow.rs # end to end against the in-process app, with a local CIMD stub
@@ -401,8 +424,8 @@ tests/
   static token.
 - **Serves**: PRD-001/US-08, PRD-001/US-05 (AC-1, AC-2 under OAuth),
   PRD-001/NFR-01 (AC-1, AC-3, AC-4 under OAuth)
-- **Depends on**: EPIC001-F1 (HTTP app, host guard, `credentials`,
-  `public_url`).
+- **Depends on**: EPIC001-F1 (HTTP app, host guard, config folder and atomic
+  writes, `public_url`).
 - **Acceptance**:
   - [ ] The Claude app connector, given only `<public_url>/mcp`, completes
     sign-in with a code from `auth code` and then calls `parrot_status`.
@@ -448,7 +471,7 @@ tests/
 #### T3: `/authorize`, the sign-in code and `control.sock`
 - **What it delivers**: `auth code` through `control.sock`, the page, the code
   check with its mutex, the rate limit and authorization codes.
-- **Design sections**: Contracts → `/authorize`, `credentials` (single
+- **Design sections**: Contracts → `/authorize`, State files (single
   writer); Components → control, cli.
 - **Acceptance**: tests cover an unknown client or redirect URI (no
   redirect), `plain` or malformed challenges, `unsupported_response_type`, a
@@ -461,13 +484,16 @@ tests/
 #### T4: `/token`, refresh families, revocation and migration
 - **What it delivers**: both grants, refresh families, `auth revoke`, startup
   pruning, `init --force`; static-token code and `rotate-token` removed.
-- **Design sections**: Contracts → `/token`, `credentials`; Components → cli.
+- **Design sections**: Contracts → `/token`, State files; Components → cli.
 - **Acceptance**: tests cover a malformed or wrong verifier, a mismatched
   `client_id` or `redirect_uri`, a reused authorization code (family
   revoked), refresh rotation, refresh reuse (family revoked), a revoke racing
-  a refresh (the token stays revoked), pruning at startup, and `serve`
-  refusing a static-token `credentials` with the `init --force` hint; an
-  end-to-end test runs the whole flow in process.
+  a refresh (the token stays revoked), `auth revoke` emptying `tokens.json`
+  and rotating `signing.key`, pruning at startup, `serve` refusing a loose
+  mode on either file or the folder, `serve` refusing a leftover
+  `credentials` with the `init --force` hint, and `init --force` writing both
+  files and deleting `credentials`; an end-to-end test runs the whole flow in
+  process.
 
 ---
 
@@ -482,7 +508,8 @@ tests/
 | Allowed redirect URIs? | Listed in the client's document, and either the two claude.ai/claude.com callbacks (exact) or loopback `http` on any port | Claude app and Claude Code callbacks; RFC 8252 for loopback. |
 | Where do issuer, resource and audience come from? | `public_url` in `config.toml`, never `Host` | Tunnels choose what `Host` to forward, and loopback speaks plain HTTP. |
 | How is sign-in approved? | A one-time code from `herdr-parrot auth code`, single use, 5 minutes, 5 checked attempts | Only someone at the laptop can approve; no auto-approval. |
-| Who writes `credentials`? | `serve` alone while it runs (lock file + mutex); the CLI goes through `control.sock` | Atomic rename prevents torn files, not lost updates. |
+| Where is OAuth state stored? | `signing.key` and `tokens.json`, both 0600; `credentials` retired | Each file holds one kind of state; with CIMD there are no client credentials. |
+| Who writes the state files? | `serve` alone while it runs (`state.lock` + mutex); the CLI goes through `control.sock` | Atomic rename prevents torn files, not lost updates. |
 | Brute force on the sign-in code? | Mutex around check-and-increment; 5 attempts; 5 POSTs per IP per 10 minutes | Parallel guesses cannot exceed the limit; burning the code needs many addresses. |
 | Access tokens? | HMAC-SHA256, 1 hour, `iss`/`aud`/`client_id`, MAC checked first with `verify_slice`, no skew | Nothing on disk; constant time; issuer and verifier share a clock. |
 | Refresh tokens? | 30 days, SHA-256 stored, rotated in families; reuse revokes the family; pruned at startup; no grace window | Detects stolen tokens; the file does not grow. |

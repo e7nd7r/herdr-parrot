@@ -17,6 +17,7 @@ related_designs: [DES-002, DES-003]  # OAuth and Neovim discovery, split out of 
 supersedes: []
 changelog:
   - 2026-12-14 (v1): Initial draft; revised in review round 1 (Neovim discovery split out to DES-003, OAuth to DES-002) and round 2 (host and Origin guard, public_url, log filters, ssh-style permission rule)
+  - 2026-12-23 (v1): Note that F8 retires `credentials`
 ---
 
 # DES-001: Foundation — an authenticated remote MCP endpoint in front of Herdr
@@ -277,6 +278,9 @@ at startup (below); the per-request read does not check the mode again.
 # ~/.config/herdr-parrot/credentials — never versioned, never logged.
 token = "<64 lowercase hex characters: 32 random bytes from the OS>"
 ```
+
+F8 (DES-002) retires `credentials`: OAuth state moves to `signing.key` and
+`tokens.json`, and `init --force` deletes this file.
 
 Every write to `credentials` is atomic:
 

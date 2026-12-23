@@ -56,7 +56,9 @@ never approves on its own: it asks for a single-use code, valid 5 minutes,
 that `herdr-parrot auth code` obtains from the running server. Access tokens
 are short-lived, HMAC-signed and bound to Parrot's configured public URL, so
 they are never stored; refresh tokens are stored only as hashes and rotate in
-families, with reuse revoking the family. `herdr-parrot auth revoke` deletes
+families, with reuse revoking the family. The signing key and the
+refresh-token state live in two 0600 files, `signing.key` and `tokens.json`,
+which replace the static token's `credentials` file. `herdr-parrot auth revoke` deletes
 the refresh tokens and rotates the signing key, which logs everyone out.
 
 ## Consequences
