@@ -3,6 +3,7 @@
 
 pub mod access;
 pub mod authorize;
+pub mod cimd;
 pub mod redirect;
 pub mod state;
 pub mod token;
