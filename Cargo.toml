@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/herdr-parrot-macos"]
+
 [package]
 name = "herdr-parrot"
 version = "0.1.0"
