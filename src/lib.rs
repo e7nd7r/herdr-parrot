@@ -5,7 +5,8 @@ pub mod cli;
 pub mod config;
 pub mod herdr;
 pub mod http;
+pub mod mcp;
 pub mod nvim;
-pub mod server;
+pub mod speech;
 
-pub use server::Parrot;
+pub use mcp::Parrot;

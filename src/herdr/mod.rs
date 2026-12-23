@@ -9,7 +9,10 @@ use std::{
     ffi::OsString,
     io,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -23,16 +26,20 @@ use tokio::{
 
 pub use error::HerdrError;
 
+/// The oldest protocol with every method Parrot uses.
+pub const MIN_PROTOCOL: u32 = 17;
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_MAX_REPLY_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Client for one Herdr socket.
-#[derive(Debug)]
+/// Client for one Herdr socket. Clones share the request counter.
+#[derive(Debug, Clone)]
 pub struct HerdrClient {
     socket: PathBuf,
     timeout: Duration,
     max_reply_bytes: u64,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
+    command_started: Arc<AtomicBool>,
 }
 
 /// What Herdr says about itself.
@@ -82,7 +89,8 @@ impl HerdrClient {
             socket: socket.into(),
             timeout: DEFAULT_TIMEOUT,
             max_reply_bytes: DEFAULT_MAX_REPLY_BYTES,
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
+            command_started: Arc::default(),
         }
     }
 
@@ -100,7 +108,23 @@ impl HerdrClient {
         self
     }
 
-    /// Sends one request on a fresh connection and decodes its result.
+    /// A clone that tracks its own commands, apart from every other tool's.
+    pub(crate) fn for_one_tool(&self) -> Self {
+        Self {
+            command_started: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Whether any part of a [`command`](Self::command) may have reached Herdr
+    /// through this client or a clone of it.
+    pub(crate) fn command_started(&self) -> bool {
+        self.command_started.load(Ordering::Relaxed)
+    }
+
+    /// Sends one read-only request on a fresh connection and decodes its result.
+    ///
+    /// Use [`command`](Self::command) for a request that changes something.
     ///
     /// # Errors
     ///
@@ -110,6 +134,31 @@ impl HerdrClient {
         &self,
         method: &str,
         params: P,
+    ) -> Result<R, HerdrError> {
+        self.request(method, params, false).await
+    }
+
+    /// Like [`call`](Self::call), for a request that changes something in Herdr.
+    ///
+    /// It remembers that the request started to go out, so that a tool can tell
+    /// "failed" from "sent, outcome unknown".
+    ///
+    /// # Errors
+    ///
+    /// As for [`call`](Self::call).
+    pub async fn command<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: P,
+    ) -> Result<R, HerdrError> {
+        self.request(method, params, true).await
+    }
+
+    async fn request<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: P,
+        is_command: bool,
     ) -> Result<R, HerdrError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
         // Params that cannot be written as JSON are a bug in the caller, and
@@ -122,7 +171,7 @@ impl HerdrClient {
         .map_err(|e| HerdrError::Io(e.into()))?;
         line.push(b'\n');
 
-        let reply = timeout(self.timeout, self.exchange(&line))
+        let reply = timeout(self.timeout, self.exchange(&line, is_command))
             .await
             .map_err(|_| HerdrError::Timeout)??;
         decode(&reply, &id)
@@ -140,7 +189,7 @@ impl HerdrClient {
     }
 
     /// Writes one line and reads one line, newline included.
-    async fn exchange(&self, line: &[u8]) -> Result<Vec<u8>, HerdrError> {
+    async fn exchange(&self, line: &[u8], is_command: bool) -> Result<Vec<u8>, HerdrError> {
         let mut stream = UnixStream::connect(&self.socket)
             .await
             .map_err(|e| match e.kind() {
@@ -149,6 +198,10 @@ impl HerdrClient {
                 }
                 _ => HerdrError::Io(e),
             })?;
+        if is_command {
+            // Set before writing: a write cut short may still have been read.
+            self.command_started.store(true, Ordering::Relaxed);
+        }
         stream.write_all(line).await.map_err(HerdrError::Io)?;
 
         let mut reply = Vec::new();
