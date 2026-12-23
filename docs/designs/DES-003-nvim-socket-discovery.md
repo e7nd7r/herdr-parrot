@@ -17,6 +17,7 @@ related_designs: [DES-001]
 supersedes: []
 changelog:
   - 2026-12-22 (v1): Initial draft, split out of DES-001 after review round 1; revised in review round 2; macOS CI deferred (wrapper crate checked locally on macOS)
+  - 2026-12-23 (v1): Repository toolchain raised from Rust 1.91.1 to 1.95.0, because sysinfo 0.40.5 requires 1.95; the sysinfo pin is unchanged
 ---
 
 # DES-003: Neovim socket discovery — find the RPC socket of the Neovim in a pane
