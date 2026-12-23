@@ -142,6 +142,17 @@ async fn finds_a_relative_listen_path_until_neovim_changes_directory() {
     assert_eq!(pane.find().await, None);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "needs nvim and unprivileged user namespaces"]
+async fn finds_a_neovim_in_its_own_network_namespace() {
+    let command = format!(r#"unshare -rn {HEADLESS} --listen "$PWD/ns.sock""#);
+    let pane = Pane::run("netns", &command);
+    let found = pane.wait_for_socket().await;
+    assert_eq!(found, pane.dir.join("ns.sock"));
+    assert_in_serverlist(&found);
+}
+
 #[tokio::test]
 #[ignore = "needs nvim"]
 async fn finds_the_same_default_socket_with_a_client_attached() {

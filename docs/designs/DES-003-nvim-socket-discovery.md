@@ -20,6 +20,7 @@ changelog:
   - 2026-12-23 (v1): Repository toolchain raised from Rust 1.91.1 to 1.95.0, because sysinfo 0.40.5 requires 1.95; the sysinfo pin is unchanged
   - 2026-12-23 (v2): Relative `--listen` paths corrected against Neovim 0.13.0: Neovim expands `serverlist()` itself, because it returns relative entries verbatim and Parrot runs in another directory; relative `--listen` followed by `:cd` is a known limitation; the relative example is `./foo.sock`, because a bare `foo.sock` is a server name, not a path
   - 2026-12-23 (v2): Two failure cases settled in PR review: relative paths are dropped when the process's working directory is unknown, because they could match another Neovim's socket in Parrot's own directory; a candidate whose socket query fails is skipped, because another may still have the socket
+  - 2026-12-23 (v2): Linux reads `/proc/<pid>/net/unix` instead of `/proc/net/unix`, which lists only the sockets of Parrot's own network namespace and misses a Neovim started in another one (for example under `unshare -n`)
 ---
 
 # DES-003: Neovim socket discovery — find the RPC socket of the Neovim in a pane
@@ -254,6 +255,7 @@ result is dropped).
 | Relative `--listen`, then `:cd` to another directory | `Ok(None)`: known limitation, the path no longer resolves to the socket. Absolute, named and default sockets are not affected |
 | Neovim started with a bare name, `--listen foo.sock` | Found: Neovim binds an absolute path in its runtime directory |
 | Socket path containing spaces | Kept whole: the path is the rest of the `/proc/net/unix` line |
+| Neovim in its own network namespace (Linux) | Found: its own `/proc/<pid>/net/unix` is read, and path sockets accept connections across network namespaces |
 | A plugin in Neovim listens on another Unix socket | Not in `serverlist()`, rejected |
 | Budget runs out with a lower-priority path already accepted | That path is returned |
 | Process of another user, or permission denied | Skipped |
@@ -283,12 +285,13 @@ result is dropped).
     (field 4, read after the last `)` of the command name) is `pid`; this is
     not an error.
   - `listening_sockets`: read the links in `/proc/<pid>/fd/`, keep
-    `socket:[<inode>]`; look the inodes up in `/proc/net/unix`; keep rows in
+    `socket:[<inode>]`; look the inodes up in `/proc/<pid>/net/unix` (the
+    process's own network namespace, which may not be Parrot's); keep rows in
     listen state (`St` = `01` and `Flags` with `__SO_ACCEPTCON`, `00010000`);
     the path is the rest of the line after the seventh field, taken whole
     (it may contain spaces); skip abstract sockets (path starting with `@`);
     resolve relative paths against `/proc/<pid>/cwd`; dedupe.
-  - The `/proc/net/unix` parser is a pure function over the file's text.
+  - The `/proc/<pid>/net/unix` parser is a pure function over the file's text.
 
 ### `unsafe` boundary
 

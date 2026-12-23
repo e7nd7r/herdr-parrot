@@ -35,7 +35,10 @@ mod finder {
             if inodes.is_empty() {
                 return Ok(Vec::new());
             }
-            let paths = listening_paths(&fs::read("/proc/net/unix")?, &inodes);
+            // The process's own table: `/proc/net/unix` lists only the sockets of
+            // this process's network namespace, and Neovim may be in another.
+            let table = empty_if_unreadable(fs::read(format!("/proc/{pid}/net/unix")))?;
+            let paths = listening_paths(&table, &inodes);
             if paths.is_empty() {
                 return Ok(paths);
             }
@@ -90,7 +93,7 @@ mod finder {
     }
 }
 
-/// Paths of the listening sockets in the text of `/proc/net/unix` whose inode
+/// Paths of the listening sockets in the text of `/proc/<pid>/net/unix` whose inode
 /// is in `inodes`, as they were bound. Abstract sockets are left out.
 fn listening_paths(table: &[u8], inodes: &HashSet<u64>) -> Vec<PathBuf> {
     table
