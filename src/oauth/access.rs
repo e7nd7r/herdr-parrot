@@ -73,7 +73,7 @@ pub struct ServerIdentity {
 }
 
 impl ServerIdentity {
-    /// `public_url` must already be validated: https, host only, no trailing slash.
+    /// `public_url` must be a bare origin in normal form, without a trailing slash.
     #[must_use]
     pub fn from_public_url(public_url: &str) -> Self {
         Self {

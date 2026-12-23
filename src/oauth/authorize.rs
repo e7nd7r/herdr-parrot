@@ -1,8 +1,34 @@
-//! Sign-in: the page shown to the user and the authorization codes it yields.
+//! `/authorize`: the page shown to the user, the one-time code that approves a
+//! sign-in, its limits, and the authorization codes that result.
 
-use std::{borrow::Cow, collections::HashMap, fmt::Write as _};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fmt::Write as _,
+    net::{IpAddr, SocketAddr},
+    sync::{Mutex as StdMutex, PoisonError},
+    time::{Duration, Instant},
+};
 
-use super::{random_token, redirect::AllowedRedirect, sha256_hex};
+use axum::{
+    Form,
+    extract::{
+        ConnectInfo, Query, State,
+        rejection::{FormRejection, QueryRejection},
+    },
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use reqwest::Url;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::sync::Mutex;
+
+use super::{
+    OAuth, Outcome, Params, random_bytes, random_token,
+    redirect::{self, AllowedRedirect},
+    sha256_hex, unix_now,
+};
 
 /// Seconds an authorization code stays redeemable.
 pub const AUTHORIZATION_CODE_TTL: u64 = 60;
@@ -63,11 +89,7 @@ impl ConsentPage<'_> {
             None => client_host.into_owned(),
         };
         let mut html = format!(
-            "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
-             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-             <title>Sign in to herdr-parrot</title>\n</head>\n<body>\n\
-             <h1>Sign in to herdr-parrot</h1>\n\
-             <p>{client} wants access to herdr-parrot at {}.</p>\n\
+            "<p>{client} wants access to herdr-parrot at {}.</p>\n\
              <p>The sign-in result goes to <strong>{}</strong>.</p>\n",
             escape(self.public_url),
             escape(self.redirect.host()),
@@ -103,10 +125,20 @@ impl ConsentPage<'_> {
             "<p><label>Code from <code>herdr-parrot auth code</code> on your laptop:\n\
              <input type=\"text\" name=\"code\" required autofocus autocomplete=\"off\" \
              autocapitalize=\"characters\" spellcheck=\"false\"></label></p>\n\
-             <button type=\"submit\">Approve</button>\n</form>\n</body>\n</html>\n",
+             <button type=\"submit\">Approve</button>\n</form>\n",
         );
-        html
+        document(&html)
     }
+}
+
+/// A complete page around `body`, which must already be escaped.
+fn document(body: &str) -> String {
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <title>Sign in to herdr-parrot</title>\n</head>\n<body>\n\
+         <h1>Sign in to herdr-parrot</h1>\n{body}</body>\n</html>\n"
+    )
 }
 
 /// Escapes text for HTML content and quoted attribute values.
@@ -180,4 +212,333 @@ impl AuthorizationCodes {
     pub(super) fn clear(&mut self) {
         self.0.clear();
     }
+}
+
+/// Characters of a sign-in code: none that look alike.
+const CODE_ALPHABET: &[u8; 31] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+const CODE_LEN: usize = 8;
+const CODE_TTL: Duration = Duration::from_mins(5);
+const MAX_FAILURES: u32 = 5;
+
+/// The pending sign-in code, if any. Whoever types it proves access to the
+/// laptop's terminal.
+#[derive(Default)]
+pub struct SignInCode(Mutex<Option<PendingCode>>);
+
+struct PendingCode {
+    sha256: [u8; 32],
+    expires_at: Instant,
+    failures: u32,
+}
+
+/// Result of [`SignInCode::redeem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInCheck {
+    /// The code was right and is now used up.
+    Accepted,
+    /// The code was checked and wrong.
+    Wrong,
+    /// Nothing to check against: none asked for, expired, used, or guessed at
+    /// too often.
+    NoCode,
+}
+
+impl SignInCode {
+    /// Creates a code valid for 5 minutes, replacing any earlier one.
+    ///
+    /// # Errors
+    /// When the operating system's random source fails.
+    pub async fn issue(&self, now: Instant) -> Result<String, getrandom::Error> {
+        let mut code = String::with_capacity(CODE_LEN + 1);
+        while code.len() < CODE_LEN {
+            // Values past the end of the alphabet are drawn again; wrapping
+            // them around would favour some characters.
+            let [byte] = random_bytes::<1>()?;
+            if let Some(symbol) = CODE_ALPHABET.get(usize::from(byte & 0x1f)) {
+                code.push(char::from(*symbol));
+            }
+        }
+        *self.0.lock().await = Some(PendingCode {
+            sha256: Sha256::digest(&code).into(),
+            expires_at: now + CODE_TTL,
+            failures: 0,
+        });
+        code.insert(CODE_LEN / 2, '-');
+        Ok(code)
+    }
+
+    /// Checks a typed code, ignoring case, spaces and dashes. The lock is held
+    /// from the check to the count, so parallel guesses cannot exceed the limit.
+    pub async fn redeem(&self, typed: &str, now: Instant) -> SignInCheck {
+        let typed: String = typed
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '-')
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        let typed: [u8; 32] = Sha256::digest(&typed).into();
+
+        let mut slot = self.0.lock().await;
+        let Some(pending) = slot.as_mut().filter(|code| code.expires_at > now) else {
+            *slot = None;
+            return SignInCheck::NoCode;
+        };
+        if pending.sha256.ct_eq(&typed).into() {
+            *slot = None;
+            return SignInCheck::Accepted;
+        }
+        pending.failures += 1;
+        if pending.failures >= MAX_FAILURES {
+            *slot = None;
+        }
+        SignInCheck::Wrong
+    }
+
+    /// Forgets the pending code.
+    pub async fn clear(&self) {
+        *self.0.lock().await = None;
+    }
+}
+
+const MAX_ATTEMPTS: usize = 5;
+const ATTEMPT_WINDOW: Duration = Duration::from_mins(10);
+
+/// Limits sign-in attempts per client address.
+#[derive(Default)]
+pub struct RateLimiter(StdMutex<HashMap<IpAddr, Vec<Instant>>>);
+
+impl RateLimiter {
+    /// Records an attempt, unless the address has used up its attempts.
+    pub fn allow(&self, address: IpAddr, now: Instant) -> bool {
+        // Every update leaves the map consistent, so a panic elsewhere is harmless.
+        let mut attempts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        attempts.retain(|_, times| {
+            times.retain(|time| now.duration_since(*time) < ATTEMPT_WINDOW);
+            !times.is_empty()
+        });
+        let times = attempts.entry(address).or_default();
+        let allowed = times.len() < MAX_ATTEMPTS;
+        if allowed {
+            times.push(now);
+        }
+        allowed
+    }
+}
+
+/// The address a request came from. A tunnel connects from loopback and
+/// appends the real address as the last `X-Forwarded-For` entry; earlier
+/// entries, and the header on any other connection, are the client's own claim.
+fn client_address(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    let peer = peer.ip().to_canonical();
+    if !peer.is_loopback() {
+        return peer;
+    }
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
+        .and_then(|value| value.to_str().ok()?.rsplit(',').next()?.trim().parse().ok())
+        .map_or(peer, |address: IpAddr| address.to_canonical())
+}
+
+/// An authorization request that passed every check.
+struct ValidRequest {
+    client_name: Option<String>,
+    client_host: String,
+    redirect: AllowedRedirect,
+    params: AuthorizeParams,
+}
+
+/// Why an authorization request cannot go on.
+enum Refusal {
+    /// The client or its redirect URI is not to be trusted, so the browser
+    /// must not be sent there.
+    Page(&'static str),
+    /// Reported to the client through the browser.
+    Redirect {
+        to: AllowedRedirect,
+        error: &'static str,
+        state: Option<String>,
+    },
+}
+
+/// `GET /authorize`: shows the page. Never approves anything.
+pub(super) async fn show(
+    State(oauth): State<OAuth>,
+    query: Result<Query<Vec<(String, String)>>, QueryRejection>,
+) -> Response {
+    let params = Params(query.map_or_else(|_| Vec::new(), |Query(params)| params));
+    match validate(&oauth, &params).await {
+        Ok(request) => page(&oauth, &request, StatusCode::OK, None),
+        Err(refusal) => refuse(&oauth, refusal),
+    }
+}
+
+/// `POST /authorize`: approves if the sign-in code is right. The form's values
+/// come from the browser, so they are checked as if the page had never been.
+pub(super) async fn approve(
+    State(oauth): State<OAuth>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    form: Result<Form<Vec<(String, String)>>, FormRejection>,
+) -> Response {
+    // Before anything else, so that a flood costs neither fetches nor guesses.
+    let address = client_address(peer, &headers);
+    if !oauth.0.limiter.allow(address, Instant::now()) {
+        let message = "Too many attempts. Wait 10 minutes and try again.";
+        let response = error_page(StatusCode::TOO_MANY_REQUESTS, message);
+        return Outcome::RATE_LIMITED.mark(response);
+    }
+    let params = Params(form.map_or_else(|_| Vec::new(), |Form(params)| params));
+    let request = match validate(&oauth, &params).await {
+        Ok(request) => request,
+        Err(refusal) => return refuse(&oauth, refusal),
+    };
+    let check = match params.one("code") {
+        Some(typed) => oauth.0.sign_in.redeem(typed, Instant::now()).await,
+        None => SignInCheck::NoCode,
+    };
+    if check != SignInCheck::Accepted {
+        // One message for every reason: a guesser learns nothing from it.
+        let message = "That code is not valid. Get a new one and try again.";
+        let response = page(&oauth, &request, StatusCode::FORBIDDEN, Some(message));
+        return Outcome::REFUSED.mark(response);
+    }
+
+    let AuthorizeParams {
+        client_id,
+        redirect_uri,
+        state,
+        code_challenge,
+        resource,
+        ..
+    } = request.params;
+    let binding = CodeBinding {
+        client_id,
+        redirect_uri,
+        code_challenge,
+        resource,
+    };
+    match oauth.0.tokens.issue_code(binding, unix_now()).await {
+        Ok(code) => {
+            let answer = [("code", code.as_str()), ("state", state.as_str())];
+            Outcome::ISSUED.mark(redirect_to(&oauth, &request.redirect, &answer))
+        }
+        Err(_) => Outcome::REFUSED.mark(error_page(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Something went wrong on the laptop.",
+        )),
+    }
+}
+
+async fn validate(oauth: &OAuth, params: &Params) -> Result<ValidRequest, Refusal> {
+    let unknown_client = Refusal::Page("This app is not one herdr-parrot accepts.");
+    let Some(client_id) = params.one("client_id") else {
+        return Err(unknown_client);
+    };
+    let Ok(client) = oauth.0.clients.get(client_id).await else {
+        return Err(unknown_client);
+    };
+    let redirect = params
+        .one("redirect_uri")
+        .and_then(|uri| redirect::check(uri, &client.redirect_uris))
+        .ok_or(Refusal::Page(
+            "This app asked for the result to go somewhere herdr-parrot does not allow.",
+        ))?;
+
+    let state = params.one("state").map(str::to_owned);
+    let refuse = |error| Refusal::Redirect {
+        to: redirect.clone(),
+        error,
+        state: state.clone(),
+    };
+    let required = |name| {
+        let value = params.one(name).map(str::to_owned);
+        value.ok_or_else(|| refuse("invalid_request"))
+    };
+    let request = AuthorizeParams {
+        response_type: required("response_type")?,
+        client_id: client_id.to_owned(),
+        redirect_uri: redirect.uri().to_owned(),
+        state: required("state")?,
+        code_challenge: required("code_challenge")?,
+        code_challenge_method: required("code_challenge_method")?,
+        resource: required("resource")?,
+    };
+    if request.response_type != "code" {
+        return Err(refuse("unsupported_response_type"));
+    }
+    if request.code_challenge_method != "S256"
+        || !is_challenge(&request.code_challenge)
+        || request.resource != oauth.0.identity.resource
+    {
+        return Err(refuse("invalid_request"));
+    }
+    let client_host = Url::parse(client_id)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned));
+    Ok(ValidRequest {
+        client_name: client.client_name.clone(),
+        client_host: client_host.unwrap_or_default(),
+        redirect,
+        params: request,
+    })
+}
+
+/// An S256 challenge: 32 bytes in base64url without padding.
+fn is_challenge(text: &str) -> bool {
+    text.len() == 43
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn page(
+    oauth: &OAuth,
+    request: &ValidRequest,
+    status: StatusCode,
+    message: Option<&str>,
+) -> Response {
+    let html = ConsentPage {
+        client_name: request.client_name.as_deref(),
+        client_host: &request.client_host,
+        public_url: &oauth.0.identity.issuer,
+        redirect: &request.redirect,
+        params: &request.params,
+        message,
+    }
+    .render();
+    (status, CONSENT_HEADERS, html).into_response()
+}
+
+fn error_page(status: StatusCode, message: &str) -> Response {
+    let html = document(&format!("<p role=\"alert\">{}</p>\n", escape(message)));
+    (status, CONSENT_HEADERS, html).into_response()
+}
+
+fn refuse(oauth: &OAuth, refusal: Refusal) -> Response {
+    Outcome::REFUSED.mark(match refusal {
+        Refusal::Page(message) => error_page(StatusCode::BAD_REQUEST, message),
+        Refusal::Redirect { to, error, state } => {
+            let mut answer = vec![("error", error)];
+            answer.extend(state.as_deref().map(|state| ("state", state)));
+            redirect_to(oauth, &to, &answer)
+        }
+    })
+}
+
+/// Sends the browser back to the client with `answer` and this server's name,
+/// which lets the client notice an answer from the wrong server.
+fn redirect_to(oauth: &OAuth, to: &AllowedRedirect, answer: &[(&str, &str)]) -> Response {
+    let Ok(mut url) = Url::parse(to.uri()) else {
+        return error_page(StatusCode::BAD_REQUEST, "The app's address is not valid.");
+    };
+    url.query_pairs_mut()
+        .extend_pairs(answer)
+        .append_pair("iss", &oauth.0.identity.issuer);
+    let headers = [
+        (header::LOCATION, url.as_str()),
+        // The address carries the authorization code.
+        (header::CACHE_CONTROL, "no-store"),
+    ];
+    (StatusCode::FOUND, headers).into_response()
 }

@@ -1,9 +1,11 @@
-//! The HTTP endpoint: host guard, request log, authentication, then MCP.
+//! The HTTP endpoint: host guard, request log, then either the OAuth routes or
+//! authentication and MCP.
 
 mod auth;
 mod guard;
 
 use std::{
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -18,7 +20,15 @@ use tokio::net::TcpListener;
 use crate::{
     Parrot,
     config::{ConfigDir, ConfigError, Settings},
+    control::ControlSocket,
     herdr::HerdrClient,
+    oauth::{
+        OAuth, Outcome,
+        access::ServerIdentity,
+        cimd::ClientDocuments,
+        state::{self, StateStore},
+        unix_now,
+    },
 };
 use guard::AllowedHosts;
 
@@ -28,33 +38,42 @@ use guard::AllowedHosts;
 ///
 /// When the configuration is unsafe or unusable, or the address is taken.
 pub async fn serve(config: ConfigDir) -> anyhow::Result<()> {
-    config.check_credentials()?;
+    let folder = config.path();
+    state::check_startup(folder)?;
     let settings = config.load_settings()?;
-    for warning in settings.warnings() {
-        tracing::warn!("{warning}");
-    }
+    let identity = ServerIdentity::from_public_url(&settings.public_origin()?);
+    let store = StateStore::open(folder)?;
+    let pruned = store.prune(unix_now())?;
+    tracing::debug!(pruned, "expired refresh tokens dropped");
+    let clients = ClientDocuments::new(settings.oauth_client_hosts.clone())?;
+    let control = ControlSocket::bind(folder)?;
+    let oauth = OAuth::new(store, identity, clients);
 
     let max_reply_bytes = u64::from(settings.herdr_max_reply_mb) * 1024 * 1024;
     let herdr = HerdrClient::from_env().with_max_reply_bytes(max_reply_bytes);
-    let app = router(config, &settings, herdr)?;
+    let app = router(oauth.clone(), &settings, herdr)?;
 
     let listener = TcpListener::bind(settings.listen)
         .await
         .with_context(|| format!("cannot listen on {}", settings.listen))?;
     tracing::info!("listening on http://{}", listener.local_addr()?);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(interrupted())
-        .await?;
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
+    // Dropping the losing branch closes and removes the control socket.
+    tokio::select! {
+        served = axum::serve(listener, app).with_graceful_shutdown(interrupted()) => served?,
+        () = control.run(oauth) => {}
+    }
     Ok(())
 }
 
-/// The whole endpoint, ready to serve.
+/// The whole endpoint. Serve it with the peer's address as connection info,
+/// which the sign-in limit needs.
 ///
 /// # Errors
 ///
 /// When a configured public host is not a hostname.
 pub fn router(
-    config: ConfigDir,
+    oauth: OAuth,
     settings: &Settings,
     herdr: HerdrClient,
 ) -> Result<Router, ConfigError> {
@@ -76,7 +95,13 @@ pub fn router(
     // The last layer added runs first.
     Ok(Router::new()
         .route_service("/mcp", mcp)
-        .route_layer(middleware::from_fn_with_state(config, auth::require_token))
+        .route_layer(middleware::from_fn_with_state(
+            oauth.clone(),
+            auth::require_token,
+        ))
+        // Merged after the authentication layer, which covers only the routes
+        // before it: signing in cannot require a token.
+        .merge(oauth.routes())
         .layer(middleware::from_fn(log_request))
         .layer(middleware::from_fn_with_state(
             allowed,
@@ -96,6 +121,7 @@ async fn log_request(request: Request, next: Next) -> Response {
         path,
         status = response.status().as_u16(),
         duration_ms = started.elapsed().as_millis(),
+        outcome = response.extensions().get::<Outcome>().map(|outcome| outcome.0),
         "request"
     );
     response

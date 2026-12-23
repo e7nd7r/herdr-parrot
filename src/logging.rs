@@ -10,11 +10,14 @@ use tracing_subscriber::{
 };
 
 /// Crates that log headers or message bodies below `WARN`.
-const CAPPED: [&str; 7] = [
+const CAPPED: [&str; 10] = [
     "rmcp",
     "hyper",
     "hyper_util",
+    "hyper_rustls",
     "h2",
+    "reqwest",
+    "rustls",
     "axum",
     "tower",
     "tower_http",
@@ -22,12 +25,19 @@ const CAPPED: [&str; 7] = [
 
 /// Logs to stderr, with the level from `RUST_LOG` (default `info`).
 pub fn init() {
+    let directives = std::env::var("RUST_LOG").unwrap_or_default();
+    subscriber(&directives, std::io::stderr).init();
+}
+
+/// What [`init`] installs, with explicit `RUST_LOG` directives and output.
+pub fn subscriber(
+    directives: &str,
+    writer: impl for<'w> MakeWriter<'w> + Send + Sync + 'static,
+) -> impl Subscriber + Send + Sync {
     let from_env = EnvFilter::builder()
         .with_default_directive(LevelFilter::INFO.into())
-        .from_env_lossy();
-    tracing_subscriber::registry()
-        .with(layer(from_env, std::io::stderr))
-        .init();
+        .parse_lossy(directives);
+    tracing_subscriber::registry().with(layer(from_env, writer))
 }
 
 /// An event must pass both filters. Capping inside the `EnvFilter` would not

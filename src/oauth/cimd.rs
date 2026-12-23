@@ -68,8 +68,7 @@ pub struct ClientDocuments {
     http: Client,
     allowed_hosts: Vec<String>,
     cache: Mutex<HashMap<String, Cached>>,
-    /// Lets tests serve documents without a TLS certificate for the host.
-    #[cfg(test)]
+    /// Only for tests: a stub cannot present a certificate for the host.
     plaintext: bool,
 }
 
@@ -88,7 +87,7 @@ impl ClientDocuments {
     }
 
     fn with_lookup(allowed_hosts: Vec<String>, lookup: Lookup) -> reqwest::Result<Self> {
-        let http = base_client(FETCH_TIMEOUT)
+        let http = base_client()
             .https_only(true)
             .dns_resolver(PublicResolver { lookup })
             .build()?;
@@ -96,8 +95,30 @@ impl ClientDocuments {
             http,
             allowed_hosts,
             cache: Mutex::default(),
-            #[cfg(test)]
             plaintext: false,
+        })
+    }
+
+    /// Fetches every document over plain HTTP from the stub at `address`,
+    /// whatever its host, within the usual limits. Not for production: nothing
+    /// proves who answers.
+    ///
+    /// # Errors
+    /// When the HTTP client cannot be built.
+    #[doc(hidden)]
+    pub fn over_plain_http_for_tests(
+        allowed_hosts: Vec<String>,
+        address: SocketAddr,
+    ) -> reqwest::Result<Self> {
+        let hosts = allowed_hosts.iter();
+        let http = hosts
+            .fold(base_client(), |client, host| client.resolve(host, address))
+            .build()?;
+        Ok(Self {
+            http,
+            allowed_hosts,
+            cache: Mutex::default(),
+            plaintext: true,
         })
     }
 
@@ -166,15 +187,13 @@ impl ClientDocuments {
 
     async fn fetch(
         &self,
-        url: Url,
+        mut url: Url,
         client_id: &str,
     ) -> Result<(ClientDocument, Duration), CimdError> {
-        #[cfg(test)]
-        let url = if self.plaintext {
-            tests::downgrade(url)
-        } else {
-            url
-        };
+        if self.plaintext {
+            // Cannot fail between two web schemes.
+            let _ = url.set_scheme("http");
+        }
         let response = self
             .http
             .get(url)
@@ -203,11 +222,11 @@ impl ClientDocuments {
 
 /// Limits that hold for every fetch. A redirect or a proxy would move the
 /// request to a host nobody vetted.
-fn base_client(timeout: Duration) -> ClientBuilder {
+fn base_client() -> ClientBuilder {
     Client::builder()
         .redirect(Policy::none())
         .no_proxy()
-        .timeout(timeout)
+        .timeout(FETCH_TIMEOUT)
 }
 
 async fn read_capped(mut response: Response) -> Result<Vec<u8>, CimdError> {
@@ -345,11 +364,6 @@ mod tests {
 
     use super::*;
 
-    pub(super) fn downgrade(mut url: Url) -> Url {
-        url.set_scheme("http").unwrap();
-        url
-    }
-
     /// Answers every connection with the same bytes and counts them.
     struct Stub {
         address: SocketAddr,
@@ -389,18 +403,8 @@ mod tests {
             self.connections.load(Ordering::SeqCst)
         }
 
-        /// Production limits, except for plain HTTP to this stub.
         fn documents(&self) -> ClientDocuments {
-            let http = base_client(Duration::from_millis(500))
-                .resolve("claude.ai", self.address)
-                .build()
-                .unwrap();
-            ClientDocuments {
-                http,
-                allowed_hosts: hosts(),
-                cache: Mutex::default(),
-                plaintext: true,
-            }
+            ClientDocuments::over_plain_http_for_tests(hosts(), self.address).unwrap()
         }
 
         async fn get(&self) -> Result<Arc<ClientDocument>, CimdError> {

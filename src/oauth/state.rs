@@ -5,14 +5,15 @@
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, Write},
+    io,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
-use super::{access::SigningKey, is_lower_hex, random_bytes, to_hex};
+use super::{access::SigningKey, is_lower_hex};
+use crate::config::write_private;
 
 const SIGNING_KEY: &str = "signing.key";
 const TOKENS: &str = "tokens.json";
@@ -58,7 +59,7 @@ pub enum StateError {
     #[error("a static-token `credentials` file is still there: run `herdr-parrot init --force`")]
     LeftoverCredentials,
     /// Another process is the writer.
-    #[error("another herdr-parrot process holds {LOCK}")]
+    #[error("another herdr-parrot is running and holds {LOCK}: stop it first")]
     Locked,
     /// Refusing to overwrite existing state.
     #[error("{file} already exists: use `herdr-parrot init --force` to replace it")]
@@ -107,7 +108,12 @@ pub struct RefreshEntry {
 /// # Errors
 /// The first problem found, with its fix in the message.
 pub fn check_startup(dir: &Path) -> Result<(), StateError> {
-    require_private(dir, 0o700)?;
+    match require_private(dir, 0o700) {
+        Err(StateError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Err(StateError::NotInitialized);
+        }
+        result => result?,
+    }
     // Checked before missing files: someone moving from the static token has
     // neither, and a plain `init` would leave the old secret on disk.
     let credentials = dir.join(CREDENTIALS);
@@ -121,9 +127,7 @@ pub fn check_startup(dir: &Path) -> Result<(), StateError> {
             });
         }
     }
-    if !exists(dir, SIGNING_KEY) && !exists(dir, TOKENS) {
-        return Err(StateError::NotInitialized);
-    }
+    require_initialized(dir)?;
     for file in [SIGNING_KEY, TOKENS] {
         match require_private(&dir.join(file), 0o600) {
             Err(StateError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
@@ -135,6 +139,18 @@ pub fn check_startup(dir: &Path) -> Result<(), StateError> {
     load_signing_key(dir)?;
     load_tokens(dir)?;
     Ok(())
+}
+
+/// Whether `init` has ever run here.
+///
+/// # Errors
+/// [`StateError::NotInitialized`] when neither state file exists.
+pub fn require_initialized(dir: &Path) -> Result<(), StateError> {
+    if exists(dir, SIGNING_KEY) || exists(dir, TOKENS) {
+        Ok(())
+    } else {
+        Err(StateError::NotInitialized)
+    }
 }
 
 /// Whether anything, even a dangling link, is at `dir/file`.
@@ -266,7 +282,7 @@ impl StateStore {
     pub fn save_tokens(&self, tokens: &TokensFile) -> Result<(), StateError> {
         let mut json = serde_json::json!(tokens).to_string();
         json.push('\n');
-        write_atomic(&self.dir, TOKENS, json.as_bytes())
+        write(&self.dir, TOKENS, json.as_bytes())
     }
 
     /// Drops expired refresh tokens and returns how many there were.
@@ -295,7 +311,7 @@ impl StateStore {
         let key = SigningKey::generate()
             .map_err(StateError::from)
             .and_then(|key| {
-                write_atomic(
+                write(
                     &self.dir,
                     SIGNING_KEY,
                     format!("{}\n", key.to_hex()).as_bytes(),
@@ -305,32 +321,8 @@ impl StateStore {
     }
 }
 
-/// Replaces `dir/name` so that a reader sees the old or the new content, never
-/// a mix, and the file is never open to others.
-fn write_atomic(dir: &Path, name: &str, content: &[u8]) -> Result<(), StateError> {
-    let temporary = dir.join(format!(".{name}.{}", to_hex(&random_bytes::<8>()?)));
-    // `create_new` fails on anything already at that path, links included.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .map_err(write_error(dir, &temporary))?;
-    let result = file
-        .write_all(content)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&temporary, dir.join(name)));
-    if let Err(source) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(StateError::Io {
-            path: dir.join(name),
-            source,
-        });
-    }
-    // The rename itself is only durable once the folder is synced.
-    File::open(dir)
-        .and_then(|dir| dir.sync_all())
-        .map_err(io_error(dir))
+fn write(dir: &Path, name: &str, content: &[u8]) -> Result<(), StateError> {
+    write_private(dir, name, content).map_err(write_error(dir, &dir.join(name)))
 }
 
 fn io_error(path: &Path) -> impl FnOnce(io::Error) -> StateError {
@@ -340,7 +332,7 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> StateError {
 
 /// Like [`io_error`], but recognizes a folder too strict to write in: startup
 /// accepts one, and "permission denied" on a temporary file would not say why.
-fn write_error(dir: &Path, path: &Path) -> impl FnOnce(io::Error) -> StateError {
+pub(crate) fn write_error(dir: &Path, path: &Path) -> impl FnOnce(io::Error) -> StateError {
     move |source| {
         let read_only = source.kind() == io::ErrorKind::PermissionDenied
             && fs::metadata(dir).is_ok_and(|folder| folder.permissions().mode() & 0o200 == 0);

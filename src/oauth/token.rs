@@ -3,6 +3,12 @@
 
 use std::{fmt, sync::Arc};
 
+use axum::{
+    Form, Json,
+    extract::{State, rejection::FormRejection},
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -10,11 +16,12 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
 use super::{
+    OAuth, Outcome, Params,
     access::{ACCESS_TOKEN_TTL, AccessClaims, ServerIdentity, sign},
     authorize::{AuthorizationCodes, CodeBinding},
     random_bytes, random_token, sha256_hex,
     state::{RefreshEntry, StateError, StateStore, TokensFile, load_signing_key, load_tokens},
-    to_hex,
+    to_hex, unix_now,
 };
 
 /// Seconds a refresh token stays valid.
@@ -302,6 +309,62 @@ impl Inner {
         tokens.refresh_tokens.retain(|entry| entry.family != family);
         self.store.save_tokens(&tokens)
     }
+}
+
+/// `POST /token`.
+pub(super) async fn endpoint(
+    State(oauth): State<OAuth>,
+    form: Result<Form<Vec<(String, String)>>, FormRejection>,
+) -> Response {
+    let result = match form {
+        Ok(Form(params)) => grant(&oauth.0.tokens, &Params(params)).await,
+        Err(_) => Err(GrantError::InvalidRequest),
+    };
+    match result {
+        Ok(tokens) => Outcome::ISSUED.mark(Json(tokens).into_response()),
+        Err(error) => Outcome::REFUSED.mark(match error.code() {
+            Some(code) => {
+                let body = Json(serde_json::json!({ "error": code }));
+                (StatusCode::BAD_REQUEST, body).into_response()
+            }
+            None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }),
+    }
+}
+
+async fn grant(tokens: &TokenService, params: &Params) -> Result<TokenResponse, GrantError> {
+    let required = |name| {
+        let value = params.one(name).map(str::to_owned);
+        value.ok_or(GrantError::InvalidRequest)
+    };
+    match required("grant_type")?.as_str() {
+        "authorization_code" => {
+            let grant = CodeGrant {
+                code: required("code")?,
+                client_id: required("client_id")?,
+                redirect_uri: required("redirect_uri")?,
+                resource: required("resource")?,
+                code_verifier: required("code_verifier")?,
+            };
+            tokens.exchange_code(grant, unix_now()).await
+        }
+        "refresh_token" => {
+            let grant = RefreshGrant {
+                refresh_token: required("refresh_token")?,
+                client_id: required("client_id")?,
+                resource: required("resource")?,
+            };
+            tokens.refresh(grant, unix_now()).await
+        }
+        _ => Err(GrantError::UnsupportedGrantType),
+    }
+}
+
+/// Middleware: keeps every answer of the token endpoint out of caches.
+pub(super) async fn no_store(mut response: Response) -> Response {
+    let value = HeaderValue::from_static("no-store");
+    response.headers_mut().insert(header::CACHE_CONTROL, value);
+    response
 }
 
 /// PKCE verifier syntax: 43 to 128 unreserved characters.
