@@ -37,13 +37,15 @@ where
     // Dropping the set on return cancels the checks still running.
     let mut running = JoinSet::new();
     let mut verdicts = Vec::new();
-    for (index, check) in checks.enumerate() {
+    // A check that panics returns nothing, so its task ID identifies it.
+    let mut task_ids = Vec::new();
+    for check in checks {
         verdicts.push(None);
-        running.spawn(async move { (index, check.await) });
+        task_ids.push(running.spawn(check).id());
     }
-    while let Ok(Some(finished)) = timeout_at(deadline, running.join_next()).await {
-        // A check that panicked keeps no verdict and is never accepted.
-        if let Ok((index, accepted)) = finished {
+    while let Ok(Some(finished)) = timeout_at(deadline, running.join_next_with_id()).await {
+        let (id, accepted) = finished.unwrap_or_else(|error| (error.id(), false));
+        if let Some(index) = task_ids.iter().position(|task_id| *task_id == id) {
             verdicts[index] = Some(accepted);
         }
         let undecided = verdicts.iter().position(|verdict| *verdict != Some(false));
@@ -196,6 +198,22 @@ mod tests {
             within(Duration::from_millis(400)),
         );
         assert_eq!(found.await, Some(good));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_check_counts_as_a_rejection() {
+        let checks = (0..3).map(|index| async move {
+            match index {
+                0 => panic!("expected by the test"),
+                1 => true,
+                _ => std::future::pending().await,
+            }
+        });
+        let start = Instant::now();
+        let accepted = first_accepted(checks, within(Duration::from_secs(2))).await;
+        assert_eq!(accepted, Some(1));
+        // Settled without waiting for the check that never finishes.
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 
