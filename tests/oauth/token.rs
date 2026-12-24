@@ -224,6 +224,19 @@ async fn refresh_reuse_revokes_only_its_family() {
 }
 
 #[tokio::test]
+async fn an_expired_rotated_token_does_not_revoke_its_family() {
+    let f = Fixture::new();
+    let first = f.sign_in().await;
+    let day_20 = NOW + 20 * DAY;
+    let second = f.refresh(&first.refresh_token, day_20).await.unwrap();
+    // Nothing was written since, so the expired entry is still in the file.
+    let day_30 = NOW + 30 * DAY;
+    let late = f.refresh(&first.refresh_token, day_30).await;
+    assert_eq!(late.unwrap_err(), GrantError::InvalidGrant);
+    f.refresh(&second.refresh_token, day_30).await.unwrap();
+}
+
+#[tokio::test]
 async fn refresh_refuses_expired_unknown_and_mismatched_requests() {
     let f = Fixture::new();
     let response = f.sign_in().await;

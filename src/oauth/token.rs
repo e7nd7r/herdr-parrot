@@ -172,7 +172,8 @@ impl TokenService {
     /// Exchanges a refresh token for a new pair.
     ///
     /// # Errors
-    /// See [`GrantError`]. Presenting an exchanged token revokes its family.
+    /// See [`GrantError`]. Presenting an exchanged token before it
+    /// expires revokes its family.
     pub async fn refresh(
         &self,
         grant: RefreshGrant,
@@ -250,6 +251,9 @@ impl Inner {
 
     fn refresh(&mut self, grant: &RefreshGrant, now: u64) -> Result<TokenResponse, GrantError> {
         let mut tokens = load_tokens(self.store.dir())?;
+        // First, so that an expired token gets the same answer whether or not
+        // a write has already removed it from the file.
+        tokens.drop_expired(now);
         let hash = sha256_hex(&grant.refresh_token);
         let entry = tokens
             .refresh_tokens
@@ -268,9 +272,6 @@ impl Inner {
         }
         if grant.resource != self.identity.resource {
             return Err(GrantError::InvalidRequest);
-        }
-        if entry.expires_at <= now {
-            return Err(GrantError::InvalidGrant);
         }
         entry.rotated = true;
         let family = entry.family.clone();
