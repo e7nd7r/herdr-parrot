@@ -38,6 +38,7 @@ just check    # formatting, clippy and tests; run it before pushing
 just fmt      # formats the code
 just lint
 just test
+just update-snapshots  # records Herdr's replies again, from a throwaway Herdr; run it after an upgrade
 ```
 
 Tests run against a scripted stand-in for Herdr's socket and never touch a real one. Logs go to
