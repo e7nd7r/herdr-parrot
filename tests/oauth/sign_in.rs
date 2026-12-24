@@ -112,18 +112,37 @@ fn five_attempts_per_address_in_any_ten_minutes() {
 }
 
 #[test]
-fn the_limiter_remembers_a_bounded_number_of_addresses() {
+fn a_full_limiter_forgets_the_address_quiet_for_longest() {
     let limiter = RateLimiter::new(5);
     let start = Instant::now();
     let address = |n: usize| IpAddr::from(u32::try_from(n).unwrap().to_be_bytes());
     for n in 0..MAX_ADDRESSES {
         assert!(limiter.allow(address(n), start));
     }
-    // Full: strangers are refused, known addresses keep their allowance.
-    assert!(!limiter.allow(address(MAX_ADDRESSES), start + 9 * MINUTE));
-    assert!(limiter.allow(address(0), start + 9 * MINUTE));
-    // Addresses whose attempts have all left the window make room again.
-    assert!(limiter.allow(address(MAX_ADDRESSES), start + 11 * MINUTE));
+    // Everyone but the last address uses up their allowance; address 0 does so
+    // most recently, and its refused request counts as activity too.
+    for n in (1..MAX_ADDRESSES - 1).chain([0]) {
+        for _ in 1..5 {
+            assert!(limiter.allow(address(n), start + MINUTE));
+        }
+    }
+    assert!(!limiter.allow(address(0), start + 2 * MINUTE));
+
+    // Full: a stranger is still admitted, and takes the place of the address
+    // that has been quiet longest, which is the last one.
+    let last = MAX_ADDRESSES - 1;
+    assert!(limiter.allow(address(MAX_ADDRESSES), start + 3 * MINUTE));
+    // It was forgotten: it had 4 requests left, and now has 5. Its return
+    // pushes out another quiet address, not the ones active since.
+    for _ in 0..5 {
+        assert!(limiter.allow(address(last), start + 3 * MINUTE));
+    }
+    assert!(!limiter.allow(address(last), start + 3 * MINUTE));
+    assert!(!limiter.allow(address(0), start + 3 * MINUTE));
+    for _ in 1..5 {
+        assert!(limiter.allow(address(MAX_ADDRESSES), start + 3 * MINUTE));
+    }
+    assert!(!limiter.allow(address(MAX_ADDRESSES), start + 3 * MINUTE));
 }
 
 #[test]

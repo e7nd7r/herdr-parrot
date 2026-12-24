@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fmt::Write as _,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{Mutex as StdMutex, PoisonError},
@@ -307,12 +307,13 @@ pub(super) const MAX_APPROVALS: usize = 5;
 /// checks no code, but may cause a fetch.
 pub(super) const MAX_PAGES: usize = 30;
 const WINDOW: Duration = Duration::from_mins(10);
-const SWEEP_INTERVAL: Duration = Duration::from_mins(1);
-/// Addresses a [`RateLimiter`] remembers. Bounds its memory and the time a
-/// sweep can hold up other requests.
+/// Addresses a [`RateLimiter`] remembers. Bounds its memory.
 pub const MAX_ADDRESSES: usize = 10_000;
 
 /// Limits requests per client address in any 10 minutes.
+///
+/// It slows down a single address. Guessing is stopped by the failure count of
+/// [`SignInCode`], which no number of addresses gets around.
 pub struct RateLimiter {
     max_requests: usize,
     seen: StdMutex<Seen>,
@@ -320,8 +321,24 @@ pub struct RateLimiter {
 
 #[derive(Default)]
 struct Seen {
-    requests: HashMap<IpAddr, Vec<Instant>>,
-    swept_at: Option<Instant>,
+    clients: HashMap<IpAddr, Requests>,
+    /// Every client once, by its last request, so that the oldest is found
+    /// without walking them all.
+    by_last_request: BTreeSet<(Instant, IpAddr)>,
+}
+
+struct Requests {
+    /// Refused ones included.
+    last: Instant,
+    allowed: Vec<Instant>,
+}
+
+impl Seen {
+    fn forget_oldest(&mut self) {
+        if let Some((_, address)) = self.by_last_request.pop_first() {
+            self.clients.remove(&address);
+        }
+    }
 }
 
 impl RateLimiter {
@@ -334,32 +351,39 @@ impl RateLimiter {
         }
     }
 
-    /// Records a request, unless the address has used up its allowance. While
-    /// the limiter is full, addresses it does not know are refused.
+    /// Records a request, unless the address has used up its allowance. A full
+    /// limiter forgets the address that has been quiet for longest: refusing
+    /// new ones would let anyone with enough addresses keep the owner out.
     pub fn allow(&self, address: IpAddr, now: Instant) -> bool {
         let address = network(address);
-        // Every update leaves the map consistent, so a panic elsewhere is harmless.
+        // Nothing below panics halfway through an update.
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        let recent = |time: &Instant| now.duration_since(*time) < WINDOW;
-        // By time alone, not whenever the map is full: a flood that keeps it
-        // full must not make every request walk it.
-        let sweep_due = seen
-            .swept_at
-            .is_none_or(|swept_at| now.duration_since(swept_at) >= SWEEP_INTERVAL);
-        if sweep_due {
-            seen.swept_at = Some(now);
-            seen.requests.retain(|_, times| times.iter().any(recent));
+        // Each address is removed once per time it was added, so a flood
+        // cannot make one request pay for all of them.
+        while let Some((last, _)) = seen.by_last_request.first()
+            && now.duration_since(*last) >= WINDOW
+        {
+            seen.forget_oldest();
         }
-        if seen.requests.len() >= MAX_ADDRESSES && !seen.requests.contains_key(&address) {
-            return false;
+        let mut allowed = match seen.clients.remove(&address) {
+            Some(requests) => {
+                seen.by_last_request.remove(&(requests.last, address));
+                requests.allowed
+            }
+            None => Vec::new(),
+        };
+        if seen.clients.len() >= MAX_ADDRESSES {
+            seen.forget_oldest();
         }
-        let times = seen.requests.entry(address).or_default();
-        times.retain(recent);
-        let allowed = times.len() < self.max_requests;
-        if allowed {
-            times.push(now);
+        allowed.retain(|time| now.duration_since(*time) < WINDOW);
+        let is_allowed = allowed.len() < self.max_requests;
+        if is_allowed {
+            allowed.push(now);
         }
-        allowed
+        seen.by_last_request.insert((now, address));
+        seen.clients
+            .insert(address, Requests { last: now, allowed });
+        is_allowed
     }
 }
 
