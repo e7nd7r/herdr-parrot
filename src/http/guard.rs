@@ -15,6 +15,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
+use super::logged;
+
 /// How a client on this machine names it. IPv6 literals carry brackets in both
 /// `Host` and `Origin`.
 const LOOPBACK: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
@@ -96,11 +98,12 @@ pub(super) async fn check_host_and_origin(
     };
     // The request log sits behind this check. The host is shown because a
     // tunnel missing from the configuration looks like a broken tunnel.
+    let host = request.headers().get(header::HOST);
     tracing::warn!(
-        method = %request.method(),
-        path = &*super::logged_path(request.uri().path()),
+        method = %logged(request.method().as_str().as_bytes()),
+        path = %logged(request.uri().path().as_bytes()),
         status = status.as_u16(),
-        host = ?request.headers().get(header::HOST),
+        host = host.map(|host| tracing::field::display(logged(host.as_bytes()))),
         "request rejected: unknown host or origin"
     );
     status.into_response()

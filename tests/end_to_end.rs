@@ -22,6 +22,7 @@ use support::{
     home::{CLIENT, Home, PUBLIC_URL},
     http::{Response, initialize, post_mcp, send, tool_call},
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const PANE_TEXT: &str = "PANE-TEXT-MUST-STAY-PRIVATE";
 /// Longest wait for the server to start, log or stop.
@@ -294,7 +295,7 @@ async fn sigterm_ends_the_server_after_the_request_in_flight() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn long_paths_are_cut_in_the_log() {
+async fn text_from_strangers_is_cut_in_the_log() {
     let (home, herdr) = (Home::initialized(), herdr());
     let server = Server::start(&home, &herdr, None);
     let longest = format!("/{}", "a".repeat(199));
@@ -307,12 +308,58 @@ async fn long_paths_are_cut_in_the_log() {
                 .unwrap();
         }
     }
+    let (long_host, long_method) = ("h".repeat(300_000), "M".repeat(300_000));
+    let not_utf8 = vec![0xff; 300_000];
+    let requests: [&[&[u8]]; 4] = [
+        &[b"GET / HTTP/1.1\r\nHost: ", long_host.as_bytes()],
+        &[b"GET / HTTP/1.1\r\nHost: ", &not_utf8],
+        // The method is logged behind the host check and in it.
+        &[long_method.as_bytes(), b" / HTTP/1.1\r\nHost: localhost"],
+        &[long_method.as_bytes(), b" / HTTP/1.1\r\nHost: evil.example"],
+    ];
+    for request in requests {
+        let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        stream.write_all(&request.concat()).await.unwrap();
+        let end = b"\r\nConnection: close\r\n\r\n";
+        stream.write_all(end).await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 4"), "{answer}");
+    }
     let (_, log) = server.interrupt();
+    for (text, count) in [
+        ("h".repeat(200), 1),
+        ("\\xff".repeat(50), 1),
+        ("M".repeat(200), 2),
+    ] {
+        assert_eq!(log.matches(&format!("\"{text}...[cut]\"")).count(), count);
+    }
+    let longest_line = log.lines().map(str::len).max().unwrap();
+    assert!(longest_line < 1000, "{longest_line}");
     let whole = |line: &&str| line.contains(&longest) && !line.contains("[cut]");
     let cut = format!("/{}...[cut]", "b".repeat(199));
     assert_eq!(log.lines().filter(whole).count(), 2, "{log}");
     assert_eq!(log.matches(&cut).count(), 2, "{log}");
     assert!(!log.contains(&"b".repeat(200)), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_client_cannot_hold_up_a_stop() {
+    let (home, herdr) = (Home::initialized(), herdr());
+    let server = Server::start(&home, &herdr, None);
+    let mut stalled = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    stalled.write_all(b"GET /mcp HTTP/1.1\r\nHo").await.unwrap();
+    // A request answered after it shows that the server has taken it on.
+    send(server.addr, "GET", "/", &[("Host", TUNNEL_HOST)], "")
+        .await
+        .unwrap();
+
+    let sent = Instant::now();
+    server.signal("-TERM");
+    let (status, log) = server.ended();
+    assert!(status.success(), "{status}: {log}");
+    assert!(sent.elapsed() < Duration::from_secs(8), "{log}");
+    assert!(!home.file("control.sock").exists());
 }
 
 /// What `auth code` prints.

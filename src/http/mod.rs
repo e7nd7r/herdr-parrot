@@ -3,10 +3,9 @@
 
 mod auth;
 mod guard;
+mod headers;
 
 use std::{
-    borrow::Cow,
-    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -19,6 +18,8 @@ use rmcp::transport::streamable_http_server::{
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
+    sync::oneshot,
+    time::sleep,
 };
 
 use crate::{
@@ -35,12 +36,18 @@ use crate::{
     },
 };
 use guard::AllowedHosts;
+use headers::{Peer, TimedListener, track_requests};
 
-/// Longest request path shown in the log, in characters.
-const MAX_LOGGED_PATH: usize = 200;
+/// Longest text from a request shown in the log, in characters.
+const MAX_LOGGED: usize = 200;
+/// Longest a client may take to send a request's headers.
+const HEADER_LIMIT: Duration = Duration::from_secs(10);
+/// Longest wait for requests in flight once told to stop. Must stay below the
+/// `ExitTimeOut` in the `LaunchAgent`, or launchd kills the process first.
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
-/// Checks the configuration, then serves until Ctrl-C or SIGTERM, and finishes
-/// the requests in flight.
+/// Checks the configuration, then serves until Ctrl-C or SIGTERM. Requests in
+/// flight then get [`DRAIN_LIMIT`] to finish.
 ///
 /// # Errors
 ///
@@ -65,11 +72,25 @@ pub async fn serve(config: ConfigDir) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot listen on {}", settings.listen))?;
     tracing::info!("listening on http://{}", listener.local_addr()?);
-    let app = app.into_make_service_with_connect_info::<SocketAddr>();
-    // Dropping the losing branch closes and removes the control socket.
+    let listener = TimedListener {
+        listener,
+        limit: HEADER_LIMIT,
+    };
+    let app = app
+        .layer(middleware::from_fn(track_requests))
+        .into_make_service_with_connect_info::<Peer>();
+    let (stopping, drain_started) = oneshot::channel();
+    let stop = async {
+        told_to_stop().await;
+        let _ = stopping.send(());
+    };
+    // Dropping the losing branches closes and removes the control socket.
     tokio::select! {
-        served = axum::serve(listener, app).with_graceful_shutdown(told_to_stop()) => served?,
+        served = axum::serve(listener, app).with_graceful_shutdown(stop) => served?,
         () = control.run(oauth) => {}
+        () = overdue(drain_started) => {
+            tracing::warn!("stopping with requests unfinished after {DRAIN_LIMIT:?}");
+        }
     }
     Ok(())
 }
@@ -121,12 +142,12 @@ pub fn router(
 /// they can carry credentials.
 async fn log_request(request: Request, next: Next) -> Response {
     let started = Instant::now();
-    let method = request.method().clone();
-    let path = logged_path(request.uri().path()).into_owned();
+    let method = logged(request.method().as_str().as_bytes());
+    let path = logged(request.uri().path().as_bytes());
     let response = next.run(request).await;
     tracing::info!(
         %method,
-        path,
+        %path,
         status = response.status().as_u16(),
         duration_ms = started.elapsed().as_millis(),
         outcome = response.extensions().get::<Outcome>().map(|outcome| outcome.0),
@@ -135,13 +156,26 @@ async fn log_request(request: Request, next: Next) -> Response {
     response
 }
 
-/// `path` as the log shows it. Strangers choose it, so without a limit they
-/// could fill the disk with few requests.
-fn logged_path(path: &str) -> Cow<'_, str> {
-    match path.char_indices().nth(MAX_LOGGED_PATH) {
-        Some((end, _)) => format!("{}...[cut]", &path[..end]).into(),
-        None => path.into(),
+/// Text from a request as the log shows it: quoted, and cut after
+/// [`MAX_LOGGED`] characters. Strangers choose it, so without a limit they could
+/// flush everything else out of the log with few requests. The cut comes after
+/// escaping, which makes some bytes four times as long.
+fn logged(text: &[u8]) -> String {
+    let mut escaped = text.escape_ascii().map(char::from);
+    let mut shown: String = escaped.by_ref().take(MAX_LOGGED).collect();
+    if escaped.next().is_some() {
+        shown += "...[cut]";
     }
+    format!("\"{shown}\"")
+}
+
+/// Ends [`DRAIN_LIMIT`] after `drain_started`.
+async fn overdue(drain_started: oneshot::Receiver<()>) {
+    if drain_started.await.is_err() {
+        // The server ended by itself, which another branch reports.
+        std::future::pending::<()>().await;
+    }
+    sleep(DRAIN_LIMIT).await;
 }
 
 /// Ends on Ctrl-C, or on SIGTERM, which is how service managers stop a process.
