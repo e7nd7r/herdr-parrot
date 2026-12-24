@@ -44,6 +44,8 @@ Herdr is exactly what Parrot resolves against.
 - Renames made by hand in Herdr work by voice at once, and names survive a
   restart of Parrot or of Herdr's session.
 - Every tool call costs at least one snapshot.
+- Anything derived from layout is derived on each call too: for example the
+  folder of a workspace is read from its first pane, never remembered.
 - Herdr's limits become Parrot's: names follow Herdr's formats, and agent
   names are lost when an agent exits (ADR-006).
 - Duplicates made by hand cannot be prevented, only reported: a name that
