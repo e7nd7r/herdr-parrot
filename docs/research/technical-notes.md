@@ -170,9 +170,16 @@ run. They settle questions from DES-004.
   (`ensure_default_workspace`), not from a replacement tab.
 - **A workspace's only tab cannot be closed** (source): `tab.close` answers
   `tab_close_failed`, "cannot close the last tab in a workspace".
-- **Worktree groups** (source): `workspace.close` on a group's main checkout
-  also closes every linked-worktree workspace with the same `repo_key`, with
-  no extra confirmation.
+- **Worktree groups** (source: `close_selected_workspace`): `workspace.close`
+  on a main checkout whose `repo_key` two or more workspaces share closes
+  every workspace with that key, linked or not, with no extra confirmation.
+  Two main checkouts can be in one group, since any non-linked workspace can
+  be the source of a worktree.
+- **`agent.start` refusals and reply** (source): it can refuse with
+  `agent_pane_busy` (it checks the shell again), `agent_name_taken` or
+  `unsupported_agent_kind`; it refuses control characters per
+  `char::is_control`; its reply leaves out `launch_pending` and
+  `interactive_ready` when false.
 - **Unnamed tabs are labelled with their position** (source:
   `tab_display_name`), not their stable `number`: after the second of three
   tabs closes, the survivor has number 3 and label `"2"`.

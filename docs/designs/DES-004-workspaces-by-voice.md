@@ -2,7 +2,7 @@
 title: "DES-004: Workspaces by voice — list, create, rename, switch to and close, start and name agents"
 date: 2026-12-23
 status: draft             # draft -> approved -> implemented (then never edited)
-iteration: 4              # bumped on each re-approval before implementation
+iteration: 5              # bumped on each re-approval before implementation
 author: Esteban Dorador
 tags: [design, herdr-parrot, mcp, workspaces, confirmation, agents]
 priority: high
@@ -20,6 +20,7 @@ changelog:
   - 2026-12-23 (v2): Owner review round 1. Workspace required on every tool that acts inside one; targets resolve by label, then Herdr id, then (panes) agent name, with no picking on collisions and the full list on a miss; one name format for everything, validated by Parrot and normalized by the assistant; uniqueness scopes; `list` returns everything with optional filters; close fingerprint without status; last-pane and replacement-tab previews; argument character rule dropped after the shell-injection spike; deny list refuses prefixes; `agent.start` waits up to 5 s; `create` tab takes a first-pane label; Herdr is the source of truth (ADR-007); spikes recorded in the technical notes
   - 2026-12-23 (v3): Blind review round 2. Every entity reference names its kind (`in_kind` on `create` pane and `start_agent`); a tab whose label is its number counts as unlabeled; `ToolError` body error, a revision of DES-001's `ToolRunner` contract; folder always sent, from the workspace's first pane by default; workspace names shaped like a workspace id refused; deny list adds `--allow-dangerously-skip-permissions` and `--settings`, matches whole elements, best effort; partial `create` outcomes; second `close` looks up the pending ids in one snapshot; tab effects in the fingerprint; `agent.focus` by pane id; shell-not-ready branch and a 15 s deadline for `start_agent`; new workspace's first tab and pane take its label; Results gaps filled; reviewer-listed choices moved to Decisions
   - 2026-12-23 (v4): Blind review round 3, against the Herdr 0.7.5 source. Closing a workspace's last pane closes the workspace; a workspace's only tab is not closable, so no code is issued; closing a worktree group's main workspace previews and fingerprints every linked workspace; typed fingerprint entries; a digits-only tab label counts as unlabeled; the socket's `agent.start` returns at once, so readiness is polled (cap 10 s, `start_agent` deadline 21 s) and `command_with_timeout` is dropped; `create` gets a 15 s deadline; paths must be absolute after `~`; arguments are typed into the shell quoted, so aliases are a stated limit and control characters are refused; deny list takes single-dash entries and adds `-y` and `--allowedTools`; normalization only for new names; `ratio` is the new pane's share; workspace-id alphabet confirmed; iteration-3 picks moved to Decisions
+  - 2026-12-23 (v5): Blind review round 4, final. A worktree group is every workspace sharing the main checkout's `repo_key`, linked or not; a last-pane close is sent as `workspace.close` only for a group's main workspace; `agent.start` gets `timeout_ms: 60000` while Parrot still polls for 10 s; a refused `agent.start` is a partial outcome; a failed poll call is skipped; missing `launch_pending`/`interactive_ready` mean false; control characters per `char::is_control`; `serve` refuses deny entries with `=` or a bare `-`/`--`; the second close repeats the only-tab check; iteration-4 picks moved to Decisions
 ---
 
 # DES-004: Workspaces by voice — list, create, rename, switch to and close, start and name agents
@@ -112,11 +113,17 @@ Facts, checked against Herdr 0.7.5 on protocol 17. The spikes are recorded in
   - Closing the last pane of a tab closes the tab; closing the last pane of
     a workspace's last tab closes the workspace.
   - `tab.close` on a workspace's only tab is refused (`tab_close_failed`).
-  - `workspace.close` on the main checkout of a worktree group also closes
-    every linked-worktree workspace of that group, with no extra
-    confirmation. Closing the main workspace's last pane reaches the same
-    group; there Herdr may answer `confirmation_required` and open its own
-    dialog in the terminal.
+  - `workspace.close` on a main checkout (`is_linked_worktree` false) whose
+    `repo_key` is shared by two or more workspaces closes **every** workspace
+    with that `repo_key`, linked or not, with no extra confirmation. Two main
+    checkouts can be in one group, because any non-linked workspace can be the
+    source of a worktree. Closing such a workspace's last pane reaches the
+    same group; there Herdr may answer `confirmation_required` and open its
+    own dialog in the terminal.
+  - Herdr can refuse `agent.start` outright, for example `agent_pane_busy`
+    (it checks the shell again), `agent_name_taken` or
+    `unsupported_agent_kind`. Its reply leaves out `launch_pending` and
+    `interactive_ready` when they are false.
   - When the session has no workspace left, Herdr creates a fresh default
     workspace. That, not a replacement tab, is the empty tab the last-pane
     spike saw.
@@ -247,7 +254,7 @@ target. Generic, so later dangerous actions reuse it. → ADR-005
 
 ### Closing the main workspace of a worktree group: refuse
 > **DISCARDED** by the owner: the preview lists and fingerprints every
-> linked workspace that closes with it, so the user hears all of it.
+> workspace of the group that closes with it, so the user hears all of it.
 
 ### `start_agent`: typed fields per provider (`model`, `effort`, …)
 > **DISCARDED**: a schema per CLI that goes stale. Arguments pass through as
@@ -395,7 +402,7 @@ kind field next to it (`kind` with `target`, `in_kind` with `in`).
 | `rename` | `kind` (`workspace`\|`tab`\|`pane`), `target`, `new_name`, `workspace` (unless kind is workspace) | yes | "Renamed tab tests to checks." |
 | `switch_to` | `kind` (`workspace`\|`tab`\|`pane`\|`agent`), `target`, `workspace` (unless kind is workspace) | yes | "Pergamini is in front." |
 | `close` | `kind` (`workspace`\|`tab`\|`pane`), `target`, `workspace` (unless kind is workspace), `confirmation?` | only with a valid code | First call: preview plus code (or, for a workspace's only tab, an offer to close the workspace instead, with no code). Second call: "Closed tab tests in pergamini." |
-| `start_agent` | `agent_kind`, `name`, `workspace`, `in_kind` (`tab`\|`pane`), `in`, `path?`, `direction?`, `ratio?`, `args?` | yes | "Started backend in pergamini." or that the pane is there but the agent isn't ready or didn't start. Own deadline: 21 s |
+| `start_agent` | `agent_kind`, `name`, `workspace`, `in_kind` (`tab`\|`pane`), `in`, `path?`, `direction?`, `ratio?`, `args?` | yes | "Started backend in pergamini, idle." or that the pane is there but the agent isn't ready or didn't start. Own deadline: 21 s |
 | `name_agent` | `workspace`, `pane`, `name` | yes | "Named the agent in pane runner front-end." |
 
 `list` is annotated `read_only_hint = true`; `close` `destructive_hint = true`.
@@ -652,11 +659,10 @@ pub enum ConfirmError {
 **What closes.** Herdr's rules decide what a close takes with it, and the
 preview says all of it:
 
-- **workspace**: all its tabs, panes and agents. If it is the main checkout
-  of a worktree group (its `worktree.is_linked_worktree` is false and other
-  workspaces share its `worktree.repo_key` as linked worktrees), every one
-  of those linked workspaces closes too, with all their tabs, panes and
-  agents.
+- **workspace**: all its tabs, panes and agents. If it is a main checkout
+  (its `worktree.is_linked_worktree` is false) and two or more workspaces
+  share its `worktree.repo_key`, every one of them closes too, whatever its
+  own `is_linked_worktree` says, with all their tabs, panes and agents.
 - **tab**: all its panes and agents. If it is the workspace's **only** tab,
   Herdr refuses to close it (below).
 - **pane**: the pane and its agent. If it is its tab's last pane, the tab
@@ -680,9 +686,10 @@ that closes is named.
 > Closing pane shell in notes also closes workspace notes, because it is its
 > last pane. It closes no agents. Confirmation code: 3hx8w2np.
 
-> Closing workspace pergamini also closes workspaces pergamini-fix and
-> pergamini-docs, its linked worktrees. It closes 3 agents: backend, still
-> working; fixer, idle; and docs, idle. Confirmation code: q4t7m1za.
+> Closing workspace pergamini also closes workspaces pergamini-2,
+> pergamini-fix and pergamini-docs, which share its repository. It closes 3
+> agents: backend, still working; fixer, idle; and docs, idle. Confirmation
+> code: q4t7m1za.
 
 The **fingerprint** records what the preview described, except statuses, as
 typed entries:
@@ -693,7 +700,7 @@ enum CloseItem {
     Pane { id: String, label: Option<String>, agent: Option<AgentShown> },
     ClosesTab { id: String },          // a pane close takes its tab with it
     ClosesWorkspace { id: String },    // a pane close takes its workspace, or a
-                                       // linked workspace closes with its group
+                                       // workspace closes with its group
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -715,17 +722,21 @@ separator.
 2. Take one snapshot and look up the pending target's Herdr id in it.
    Absent: "It's already closed."
 3. Rebuild the fingerprint from the same snapshot. Different (a pane, agent
-   or linked workspace appeared, disappeared or was renamed, or the tab or
+   or group workspace appeared, disappeared or was renamed, or the tab or
    workspace effects changed): "That changed since I described it, so I
    closed nothing. Ask again to hear what would close now."
 4. Resolve the call's `kind`, `workspace` and `target` in the same snapshot.
    Not the pending id (including a miss or collision): "That confirmation was
    for something else, so nothing was closed."
-5. Close with `command`: `workspace.close`, `tab.close` or `pane.close`. A
-   pane close whose preview said the workspace closes is sent as
-   `workspace.close` for that workspace, the effect the user agreed to, so
-   Herdr's own terminal dialog for a worktree group is never opened. "Closed
-   tab tests in pergamini."
+5. For a tab, repeat the only-tab check on the same snapshot: if its other
+   tabs were closed since the preview, close nothing and give the same offer
+   to close the workspace instead.
+6. Close with `command`: `workspace.close`, `tab.close` or `pane.close`. A
+   last-pane close is sent as `workspace.close` only when the closing
+   workspace is the main checkout of a group of two or more, so Herdr's own
+   terminal dialog is never opened; otherwise it is sent as `pane.close`,
+   which, if a tab or agent appears in the moment before the command, closes
+   only the agreed pane. "Closed tab tests in pergamini."
 
 Every close, of any kind, goes through these two steps. An agent is closed by
 closing its pane.
@@ -757,8 +768,8 @@ created:
 
 1. `agent_kind` is in `start_agent_kinds`: "I can only start claude agents."
 2. `name` is valid (Name format) and free among live agents.
-3. No argument contains a control character (U+0000–U+001F, U+007F), which
-   Herdr would refuse after the pane was made: "I can't pass an argument with
+3. No argument contains a control character (`char::is_control`, the same
+   check Herdr makes), which Herdr would refuse after the pane was made: "I can't pass an argument with
    a line break or other control character."
 4. No argument is denied (Denied-argument rule).
 5. The folder is known: `path` or the workspace's folder (Folders).
@@ -776,26 +787,35 @@ Then:
 3. **Shell not ready after 1 s**: `agent.start` is not sent. Answer: "I made
    the pane in tab editor, but its shell wasn't ready, so backend didn't
    start." (not `isError`).
-4. Otherwise `agent.start {name, kind, pane_id, timeout_ms: 10000, args}`
+4. Otherwise `agent.start {name, kind, pane_id, timeout_ms: 60000, args}`
    with `command`. Herdr types the command and answers at once with
-   `launch_pending: true`; this is not yet a start.
+   `launch_pending: true`; this is not yet a start. `timeout_ms` is longer
+   than Parrot's 10 s wait, so a slow start, or an agent that goes straight
+   to `working` on a prompt in `args`, keeps its agreed name; the cost is
+   that the name stays reserved for up to a minute if the command never
+   starts.
 5. Poll `agent.get {target: name}` every 250 ms, for at most 10 s from the
    `agent.start` reply (the loop as a whole is bounded, each call included),
    following Herdr's CLI:
    - **ready**: `interactive_ready` is true;
    - **failed**: `launch_pending` is false and the agent isn't ready, or the
      name is gone (`agent.get` finds no such agent).
+   - A missing `launch_pending` or `interactive_ready` counts as false, as
+     Herdr leaves them out when false.
+   - A poll call that times out or fails without a definite answer is
+     skipped, and polling carries on until the cap.
 6. Answers:
    - ready: "Started backend in pergamini, idle." The agent's status is
      always included, because `blocked` counts as ready on 0.7.5: "Started
      backend in pergamini; it's waiting for you, maybe at a prompt." (not
      `isError`);
-   - failed: "I made the pane in tab editor, but backend didn't start." (not
-     `isError`);
+   - failed, or Herdr refused `agent.start` itself (a `Remote` error such as
+     `agent_pane_busy`, `agent_name_taken` or `unsupported_agent_kind`): "I
+     made the pane in tab editor, but backend didn't start." (a partial
+     outcome, not `isError`);
    - 10 s without either: "I started backend in tab editor, but it isn't
-     ready yet, and Herdr may drop its name; check with list and name it
-     again if needed." (not `isError`), since Herdr clears the name at
-     `timeout_ms`;
+     ready yet; check with list." (not `isError`). Herdr keeps the name for
+     up to a minute while the agent comes up;
    - unknown outcome of the `agent.start` call itself (transport timeout,
      unreadable reply): DES-001's "I sent it, but I don't have a confirmation
      yet."
@@ -865,8 +885,10 @@ pub struct Settings {
 
 Both are plain settings in `config.toml` (layered as in DES-001); `init`
 writes the defaults. `serve` refuses to start if an entry of either list is
-empty, or a denied entry has more than one space, does not start with `-`, or
-is a short flag (single `-`) with a value.
+empty, or a denied entry has more than one space, does not start with `-`,
+is a bare `-` or `--`, is a short flag (single `-`) with a value, or contains
+`=`, which could never match: "Write --permission-mode=bypassPermissions as
+--permission-mode bypassPermissions in start_agent_denied_args."
 An empty `start_agent_kinds` is allowed and refuses every start.
 
 ### Results
@@ -895,7 +917,7 @@ reading them aloud. Added to `speech`; refusals are `ToolError::Refused`
 | a workspace's only tab | as in `close` (offer to close the workspace) | refused |
 | confirmation refused, target gone or changed | as in `close`, second call | refused |
 | kind not allowed, control character, denied argument | as in `start_agent` | refused |
-| started (with status), pane made but shell not ready, agent failed or not ready in 10 s | as in `start_agent` | success |
+| started (with status), pane made but shell not ready, agent failed, `agent.start` refused by Herdr, or not ready in 10 s | as in `start_agent` | success |
 
 ### Server instructions (appended to DES-001's)
 
@@ -1108,16 +1130,20 @@ tests/
   drops the oldest; against a stub Herdr: the first call sends no close
   method, names every agent with its status, and says when the tab or the
   workspace closes too; a workspace's only tab issues no code and offers to
-  close the workspace; closing the main workspace of a worktree group (in
-  the fixture) names every linked workspace and its agents, directly and
-  through the main workspace's last pane, and the fingerprint covers them;
+  close the workspace, on the first call and again on the second when the
+  other tabs were closed since the preview; closing the main workspace of a
+  worktree group (in the fixture, with a second main-checkout workspace and
+  linked ones sharing its `repo_key`) names every workspace of the group and
+  its agents, linked or not, directly and through the main workspace's last
+  pane, and the fingerprint covers them;
   the second call closes only with a valid code for the same kind, workspace
   and target; a missing, wrong, expired, reused or mismatched code, a target
-  closed since the preview ("already closed"), a pane, agent or linked
+  closed since the preview ("already closed"), a pane, agent or group
   workspace that appeared, disappeared or was renamed, or a sibling pane
   closed by hand so that the tab would now close too, sends no close method,
-  while a status change alone does not block; a last-pane close previewed as
-  a workspace close sends `workspace.close`; the second call takes exactly
+  while a status change alone does not block; a last-pane close sends
+  `workspace.close` only for a group's main workspace and `pane.close`
+  otherwise; the second call takes exactly
   one snapshot; manual check on an isolated Herdr session with two
   workspaces: closing a tab with a working agent is previewed, then closed
   after the second call, and closing a workspace's last pane closes that
@@ -1133,15 +1159,20 @@ tests/
   value, refuses `-y` and `-y=true` but not `-yv`,
   and accepts `--model opus`, a bare `--`, arguments with spaces or quotes,
   and `--append-system-prompt "never use --yolo"`; `serve` accepts a short
-  entry and refuses a short entry with a value; against a stub Herdr: an
-  unconfigured kind, a denied argument, an argument with a newline, an
-  invalid or taken name or an unknown folder creates nothing; `pane.split`
+  entry and refuses a short entry with a value, an entry containing `=`
+  (naming the space form), and a bare `-` or `--`; against a stub Herdr: an
+  unconfigured kind, a denied argument, an argument with a newline or a
+  U+0085 control character, an invalid or taken name or an unknown folder
+  creates nothing; `pane.split`
   comes before `agent.start` with an explicit `cwd`; a shell not ready after
   1 s sends no `agent.start` and says so; after `agent.start` answers
   `launch_pending`, polling reports ready (with the agent's status, including
-  `blocked`), failed (`launch_pending` false and not ready, or the name
-  gone), or not ready after 10 s with the naming warning, always within the
-  21 s deadline; `name_agent` sends `agent.rename` for the agent in the
+  `blocked`), failed (`launch_pending` false or missing and not ready, or
+  the name gone), or not ready after 10 s, always within the 21 s deadline;
+  `agent.start` is sent with `timeout_ms: 60000`; a `Remote` refusal of
+  `agent.start` (`agent_pane_busy`, `agent_name_taken`,
+  `unsupported_agent_kind`) gives the partial outcome, not an error; a poll
+  call that times out is skipped and polling continues; `name_agent` sends `agent.rename` for the agent in the
   resolved pane and refuses a pane with no agent; the handler's `initialize`
   response carries the appended instructions; manual check on an isolated
   Herdr session: a claude agent starts in a new pane with its name, the
@@ -1189,9 +1220,10 @@ tests/
 | Order of the second call? | Redeem, then one snapshot: pending id present, fingerprint equal, call names that same id | Gives "already closed" and "changed" answers instead of a miss. |
 | Codes? | 8 characters, 2 minutes, at most 32 pending; "don't read aloud" lives in the server instructions | Long enough to read a preview and hear an answer. |
 | Which closes need it? | Every close; close kinds are workspace, tab and pane; an agent closes with its pane | "Confirmation applies before closing any agent." |
-| Last pane of a tab, or of a workspace? | The preview says the tab closes; for a workspace's last pane, that the workspace closes, sent as `workspace.close` | Herdr closes the workspace (0.7.5 source); the user must hear it. |
-| A workspace's only tab? | No code; the tool offers to close the workspace instead, and the assistant starts a normal workspace close if the user agrees | Herdr refuses `tab.close` on the last tab. |
-| Worktree groups? | Closing a group's main workspace (directly or through its last pane) previews and fingerprints every linked workspace and its agents | Herdr closes them with it, with no extra confirmation. → ADR-005 |
+| Last pane of a tab, or of a workspace? | The preview says the tab closes; for a workspace's last pane, that the workspace closes | Herdr closes the workspace (0.7.5 source); the user must hear it. |
+| Which command closes a workspace's last pane? | `workspace.close` only when the workspace is the main checkout of a group of two or more; `pane.close` otherwise | Avoids Herdr's terminal dialog for a group; elsewhere `pane.close` limits the damage if something appears in the moment before the command. |
+| A workspace's only tab? | No code; the tool offers to close the workspace instead, and the assistant starts a normal workspace close if the user agrees; checked again on the second call | Herdr refuses `tab.close` on the last tab. |
+| Worktree groups? | Closing a main checkout whose `repo_key` two or more workspaces share (directly or through its last pane) previews and fingerprints every workspace with that key, linked or not, and its agents | Herdr closes them all with it, with no extra confirmation. → ADR-005 |
 | Does it prove the user said yes? | No; it forces the assistant to ask | The server cannot hear the user. |
 | Where are agreed names stored? | Herdr agent names via `agent.rename`; pane labels stay the panes' own names | Unique and accepted by every `agent.*` call. → ADR-006 |
 | How is an agent named? | `name_agent` takes a `pane` reference and names the agent in it | Reaches agents with no name. |
@@ -1203,8 +1235,13 @@ tests/
 | Permission-bypass flags? | Refused by `start_agent_denied_args`: `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`, `--permission-mode bypassPermissions`, `--settings` (entirely), `--allowedTools`/`--allowed-tools`, `--yolo`, `-y`, `--dangerously-bypass-approvals-and-sandbox`; long flags with prefix, `=` and two-element forms, short flags exactly; best effort | A token holder must not start an agent with its checks off or pre-approved; no list can be complete. |
 | Allowed despite the risk? | `--agents`, `--mcp-config`, `--plugin-dir` | Owner's call: useful, and not a direct permission bypass. |
 | Shell aliases? | A stated limit of the deny list | Herdr types the command into the user's shell, which expands aliases. |
+| Malformed deny entries? | `serve` refuses entries containing `=` (naming the space form) and a bare `-` or `--` | They could never match, so the protection would silently be missing. |
+| Control characters? | Refused per `char::is_control`, before `pane.split` | Same check as Herdr's; otherwise a stray pane is left behind. |
 | `start_agent`'s new pane? | Unlabeled; addressed by its agent's name | The agent name is the name the user agreed. |
-| How does `start_agent` know the agent started? | Polls `agent.get` as Herdr's CLI does: ready on `interactive_ready`, failed when `launch_pending` is false and not ready or the name is gone; 10 s cap; status always reported | The socket's `agent.start` answers at once; `blocked` counts as ready. |
+| How does `start_agent` know the agent started? | Polls `agent.get` every 250 ms as Herdr's CLI does: ready on `interactive_ready`, failed when `launch_pending` is false and not ready or the name is gone (missing fields count as false; a failed poll call is skipped); 10 s cap; status always reported, `blocked` said as waiting at a prompt | The socket's `agent.start` answers at once; `blocked` counts as ready. |
+| `timeout_ms` sent to Herdr? | 60000, longer than Parrot's 10 s wait | A slow or busy start keeps its agreed name; Herdr clears the name at `timeout_ms`. |
+| Herdr refuses `agent.start`? | Partial outcome: "I made the pane in tab X, but Y didn't start." | The pane exists; a plain error would invite a retry and a second pane. |
+| New server instructions? | Ask before turning an only-tab refusal into a workspace close; start over on a refused code; relay `start_agent`'s reported state | They match the tool contracts. |
 | Shell not ready? | `agent.start` not sent; the pane stays and the result says so | Nothing would start in a pane without a prompt. |
 | Moving panes between tabs? | Out of scope | `pane.move` is reported to kill the agent in the moved pane. |
 | Guarding Parrot's own pane? | Not needed | Parrot runs as a LaunchAgent outside any Herdr session (assumption). |

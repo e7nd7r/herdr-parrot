@@ -43,8 +43,8 @@ about two minutes, and are bound to one action, one target and a fingerprint
 of what was described. For a close, the fingerprint is a set of typed entries: which panes and
 agents would close and their names, in every workspace that closes, plus the
 effects the description mentioned (a tab that closes with its last pane, a
-workspace that closes with its last pane, the linked workspaces of a
-worktree group that close with its main checkout); agent status is left out, because the description already says
+workspace that closes with its last pane, every workspace sharing a main
+checkout's repository that Herdr closes with it, linked or not); agent status is left out, because the description already says
 what is working and a status flip changes nothing about the decision. Pending codes live in memory in the running server.
 On the second call Parrot spends the code, takes one fresh snapshot, finds
 the pending target by its id in it, and acts only if the fingerprint still
