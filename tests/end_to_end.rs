@@ -6,6 +6,7 @@ mod support;
 use std::{
     io::{BufRead, BufReader},
     net::SocketAddr,
+    os::unix::fs::PermissionsExt,
     process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc::{Receiver, RecvTimeoutError, channel},
     thread,
@@ -15,8 +16,8 @@ use std::{
 use serde_json::json;
 use support::{
     fake_herdr::{FakeHerdr, Reply},
-    home::{Home, token_in},
-    http::{Response, initialize, post_mcp, tool_call},
+    home::{CLIENT, Home, PUBLIC_URL},
+    http::{Response, initialize, post_mcp, send, tool_call},
 };
 
 const PANE_TEXT: &str = "PANE-TEXT-MUST-STAY-PRIVATE";
@@ -39,7 +40,6 @@ impl Server {
         command
             .env("HERDR_SOCKET_PATH", herdr.socket())
             .env("HERDR_PARROT_LISTEN", "127.0.0.1:0")
-            .env("HERDR_PARROT_PUBLIC_URL", format!("https://{TUNNEL_HOST}"))
             .stderr(Stdio::piped());
         if let Some(directives) = rust_log {
             command.env("RUST_LOG", directives);
@@ -81,6 +81,30 @@ impl Server {
         post_mcp(self.addr, &headers, &tool_call("parrot_status"))
             .await
             .unwrap()
+    }
+
+    async fn post_form(&self, path: &str, form: &str) -> Response {
+        let headers = [
+            ("Host", TUNNEL_HOST),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ];
+        send(self.addr, "POST", path, &headers, form).await.unwrap()
+    }
+
+    /// Exchanges a refresh token.
+    async fn refresh(&self, token: &str) -> Response {
+        let form = format!(
+            "grant_type=refresh_token&refresh_token={token}&client_id={CLIENT}\
+             &resource={PUBLIC_URL}/mcp"
+        );
+        self.post_form("/token", &form).await
+    }
+
+    /// Posts the sign-in form for a client that is not allowed, which is
+    /// refused without a request to the outside.
+    async fn approve(&self, code: &str) -> Response {
+        let form = format!("client_id=https://evil.example/client&code={code}");
+        self.post_form("/authorize", &form).await
     }
 
     /// Presses Ctrl-C and returns the exit status and the whole log.
@@ -126,7 +150,7 @@ fn herdr() -> FakeHerdr {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_connects_calls_the_tool_and_ctrl_c_ends_the_server() {
     let (home, herdr) = (Home::initialized(), herdr());
-    let token = token_in(&home.credentials());
+    let token = home.access_token();
     let server = Server::start(&home, &herdr, None);
     assert!(server.addr.ip().is_loopback());
 
@@ -166,43 +190,88 @@ async fn a_client_connects_calls_the_tool_and_ctrl_c_ends_the_server() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn rotating_the_token_locks_out_the_old_one_without_a_restart() {
+async fn auth_commands_reach_the_running_server() {
     let (home, herdr) = (Home::initialized(), herdr());
-    let old = token_in(&home.credentials());
+    home.write_refresh_token("REFRESH");
+    let token = home.access_token();
     let server = Server::start(&home, &herdr, None);
-    assert_eq!(server.status(&old).await.status, 200);
+    let socket = std::fs::metadata(home.file("control.sock")).unwrap();
+    assert_eq!(socket.permissions().mode() & 0o777, 0o600);
 
-    assert!(home.run(&["rotate-token"]).status.success());
+    let first = code(&home);
+    assert_eq!(first.len(), 9, "{first:?}");
+    assert_ne!(code(&home), first);
 
-    assert_eq!(server.status(&old).await.status, 401);
-    assert_eq!(
-        server.status(&token_in(&home.credentials())).await.status,
-        200
-    );
+    assert_eq!(server.status(&token).await.status, 200);
+    assert!(home.run(&["auth", "revoke"]).status.success());
+    assert_eq!(server.status(&token).await.status, 401);
+    assert_eq!(server.refresh("REFRESH").await.status, 400);
+    assert_eq!(server.status(&home.access_token()).await.status, 200);
+
+    let (status, log) = server.interrupt();
+    assert!(status.success(), "{log}");
+    assert!(!home.file("control.sock").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn no_log_level_reveals_the_token_or_message_bodies() {
+async fn a_socket_left_by_a_killed_server_does_not_block_the_next() {
     let (home, herdr) = (Home::initialized(), herdr());
-    let token = token_in(&home.credentials());
+    let mut server = Server::start(&home, &herdr, None);
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    assert!(home.file("control.sock").exists());
+    let output = home.run(&["auth", "code"]);
+    assert!(!output.status.success());
+    // With no server left, revoking writes the files directly.
+    assert!(home.run(&["auth", "revoke"]).status.success());
+
+    let _server = Server::start(&home, &herdr, None);
+    code(&home);
+}
+
+/// What `auth code` prints.
+fn code(home: &Home) -> String {
+    let output = home.run(&["auth", "code"]);
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_log_level_reveals_secrets_or_message_bodies() {
+    let herdr = herdr();
     for directives in [
         "trace",
         // Parrot's own target is named because per-module directives alone
         // silence everything else, and the test needs to see that it logged.
         "rmcp::transport=trace,hyper::proto=trace,herdr_parrot=trace",
-        "trace,rmcp=trace,hyper=trace,hyper_util=trace,axum=trace,tower=trace,tower_http=trace",
+        "trace,rmcp=trace,hyper=trace,hyper_util=trace,axum=trace,tower=trace,tower_http=trace,\
+         reqwest=trace,rustls=trace,hyper_rustls=trace",
     ] {
+        let home = Home::initialized();
+        home.write_refresh_token("OLD-REFRESH-TOKEN");
         let server = Server::start(&home, &herdr, Some(directives));
-        assert_eq!(server.status(&token).await.status, 200);
+        let sign_in_code = code(&home);
+        let refused = server.approve(&sign_in_code).await;
+        assert_eq!(refused.status, 400, "{refused:?}");
+        let issued = server.refresh("OLD-REFRESH-TOKEN").await;
+        assert_eq!(issued.status, 200, "{issued:?}");
+        let issued: serde_json::Value = serde_json::from_str(&issued.body).unwrap();
+        let access = issued["access_token"].as_str().unwrap();
+        let refresh = issued["refresh_token"].as_str().unwrap();
+        assert_eq!(server.status(access).await.status, 200);
         assert_eq!(server.status("WRONG-TOKEN").await.status, 401);
         let (_, log) = server.interrupt();
 
         assert!(
-            log.contains("tool call"),
+            log.contains("tool call") && log.contains("issued") && log.contains("refused"),
             "nothing was logged with {directives}: {log}"
         );
         for secret in [
-            &token,
+            access,
+            refresh,
+            "OLD-REFRESH-TOKEN",
+            &sign_in_code,
+            home.read("signing.key").trim(),
             "WRONG-TOKEN",
             PANE_TEXT,
             "is reachable on protocol",
@@ -219,7 +288,7 @@ async fn no_log_level_reveals_the_token_or_message_bodies() {
 #[tokio::test(flavor = "multi_thread")]
 async fn status_answers_in_under_a_second_at_p95() {
     let (home, herdr) = (Home::initialized(), herdr());
-    let token = token_in(&home.credentials());
+    let token = home.access_token();
     let server = Server::start(&home, &herdr, None);
 
     let mut times = Vec::new();

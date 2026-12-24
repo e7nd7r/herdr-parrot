@@ -1,4 +1,4 @@
-//! The configuration folder: what `init` and `rotate-token` write, and what
+//! The configuration folder: what `init` and `auth revoke` write, and what
 //! `serve` refuses to start with.
 
 mod support;
@@ -6,42 +6,22 @@ mod support;
 use std::{
     fs,
     io::{BufRead, BufReader},
-    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
     process::{Output, Stdio},
 };
 
 use herdr_parrot::config::{ConfigDir, Settings};
-use support::home::{Home, finish, token_in};
+use support::home::{Home, PUBLIC_URL, finish};
 
 trait ServeChecks {
     fn assert_serve_refuses(&self, reason: &str);
-    fn serve_log_until(&self, envs: &[(&str, &str)], marker: &str) -> String;
 }
 
 impl ServeChecks for Home {
     /// Asserts that `serve` exits with one line on stderr that mentions `reason`.
     fn assert_serve_refuses(&self, reason: &str) {
         assert_refused(&self.run(&["serve"]), reason);
-    }
-
-    /// Everything `serve` logs up to and including the line that contains
-    /// `marker`, or all of it if the marker never comes.
-    fn serve_log_until(&self, envs: &[(&str, &str)], marker: &str) -> String {
-        let mut child = self
-            .command(&["serve"])
-            .env("HERDR_PARROT_LISTEN", "127.0.0.1:0")
-            .envs(envs.iter().copied())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut log = String::new();
-        let mut stderr = BufReader::new(child.stderr.take().unwrap());
-        while !log.contains(marker) && stderr.read_line(&mut log).unwrap() > 0 {}
-        let _ = child.kill();
-        child.wait().unwrap();
-        log
     }
 }
 
@@ -78,36 +58,48 @@ fn names_in(folder: &Path) -> Vec<String> {
 
 // init
 
+const FILES: [&str; 4] = ["config.toml", "signing.key", "state.lock", "tokens.json"];
+
 #[test]
-fn init_creates_a_private_folder_and_credentials_and_prints_the_token() {
+fn init_creates_a_private_folder_and_the_state_files() {
     let home = Home::new();
     let output = home.run(&["init"]);
     assert!(output.status.success(), "{output:?}");
 
-    assert_eq!(names_in(&home.folder()), ["config.toml", "credentials"]);
+    assert_eq!(names_in(&home.folder()), FILES);
     assert_eq!(mode(&home.folder()), 0o700);
-    assert_eq!(mode(&home.credentials()), 0o600);
-    assert_eq!(mode(&home.folder().join("config.toml")), 0o644);
-
-    let token = token_in(&home.credentials());
-    assert_eq!(token.len(), 64);
+    assert_eq!(mode(&home.file("config.toml")), 0o644);
+    for secret in ["signing.key", "tokens.json"] {
+        assert_eq!(mode(&home.file(secret)), 0o600);
+    }
+    // There is nothing to paste any more, so nothing secret is printed.
+    let key = home.read("signing.key");
     assert!(
-        token
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "{token}"
+        !String::from_utf8(output.stdout)
+            .unwrap()
+            .contains(key.trim())
     );
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains(&format!("Bearer {token}")), "{stdout}");
 }
 
 #[test]
-fn init_refuses_a_second_run_and_keeps_the_token() {
+fn init_refuses_a_second_run_and_keeps_the_state() {
     let home = Home::initialized();
-    let before = fs::read(home.credentials()).unwrap();
+    let before = home.read("signing.key");
+    assert_refused(&home.run(&["init"]), "init --force");
+    assert_eq!(home.read("signing.key"), before);
+}
 
-    assert_refused(&home.run(&["init"]), "already exists");
-    assert_eq!(fs::read(home.credentials()).unwrap(), before);
+#[test]
+fn init_force_replaces_the_state_and_deletes_credentials() {
+    let home = Home::initialized();
+    let before = home.read("signing.key");
+    fs::write(home.file("credentials"), "token = \"old\"\n").unwrap();
+    home.assert_serve_refuses("herdr-parrot init --force");
+
+    let output = home.run(&["init", "--force"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(names_in(&home.folder()), FILES);
+    assert_ne!(home.read("signing.key"), before);
 }
 
 #[test]
@@ -136,126 +128,153 @@ fn default_config_file_holds_the_built_in_defaults() {
     );
 }
 
-// rotate-token
+// auth
 
 #[test]
-fn rotate_token_replaces_the_file_atomically() {
+fn auth_revoke_without_a_server_rotates_the_key_and_empties_the_tokens() {
     let home = Home::initialized();
-    let old = token_in(&home.credentials());
-    let old_inode = fs::metadata(home.credentials()).unwrap().ino();
+    let key = home.read("signing.key");
+    let empty = home.read("tokens.json");
+    home.write_refresh_token("some token");
+    let old_inode = fs::metadata(home.file("tokens.json")).unwrap().ino();
 
-    let output = home.run(&["rotate-token"]);
+    let output = home.run(&["auth", "revoke"]);
     assert!(output.status.success(), "{output:?}");
 
-    let new = token_in(&home.credentials());
-    assert_ne!(new, old);
-    assert!(String::from_utf8(output.stdout).unwrap().contains(&new));
-    assert_eq!(mode(&home.credentials()), 0o600);
+    assert_ne!(home.read("signing.key"), key);
+    assert_eq!(home.read("tokens.json"), empty);
     // A new inode means a complete file was renamed into place, not rewritten.
-    assert_ne!(fs::metadata(home.credentials()).unwrap().ino(), old_inode);
-    assert_eq!(names_in(&home.folder()), ["config.toml", "credentials"]);
-}
-
-#[test]
-fn rotate_token_replaces_a_link_instead_of_writing_through_it() {
-    let home = Home::initialized();
-    let outside = home.path().join("outside");
-    fs::write(&outside, "untouched").unwrap();
-    fs::remove_file(home.credentials()).unwrap();
-    symlink(&outside, home.credentials()).unwrap();
-
-    assert!(home.run(&["rotate-token"]).status.success());
-
-    assert_eq!(fs::read_to_string(outside).unwrap(), "untouched");
-    assert!(
-        !fs::symlink_metadata(home.credentials())
-            .unwrap()
-            .is_symlink()
+    assert_ne!(
+        fs::metadata(home.file("tokens.json")).unwrap().ino(),
+        old_inode
     );
+    assert_eq!(names_in(&home.folder()), FILES);
 }
 
 #[test]
-fn a_failed_write_leaves_no_temporary_file() {
+fn auth_revoke_succeeds_with_a_warning_when_the_folder_cannot_be_synced() {
     let home = Home::initialized();
-    // A folder in the way makes the final rename fail.
-    fs::remove_file(home.credentials()).unwrap();
-    fs::create_dir(home.credentials()).unwrap();
-
-    assert!(!home.run(&["rotate-token"]).status.success());
-    assert_eq!(names_in(&home.folder()), ["config.toml", "credentials"]);
-}
-
-#[test]
-fn rotate_token_still_prints_the_token_when_the_folder_cannot_be_synced() {
-    let home = Home::initialized();
-    let old = token_in(&home.credentials());
+    let key = home.read("signing.key");
     // Files can be created and renamed in a folder without read permission, but
     // it cannot be opened, so only the final sync fails.
     set_mode(&home.folder(), 0o300);
-    let output = home.run(&["rotate-token"]);
+    let output = home.run(&["auth", "revoke"]);
     set_mode(&home.folder(), 0o700);
 
     assert!(output.status.success(), "{output:?}");
-    let new = token_in(&home.credentials());
-    assert_ne!(new, old);
-    assert!(String::from_utf8_lossy(&output.stdout).contains(&new));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("WARN") && !stderr.contains(&new),
-        "{stderr}"
-    );
+    assert_ne!(home.read("signing.key"), key);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("WARN"));
 }
 
 #[test]
-fn rotate_token_without_credentials_points_to_init() {
-    assert_refused(&Home::new().run(&["rotate-token"]), "herdr-parrot init");
+fn auth_revoke_without_state_points_to_init() {
+    assert_refused(&Home::new().run(&["auth", "revoke"]), "herdr-parrot init");
+    let home = Home::new();
+    fs::create_dir_all(home.folder()).unwrap();
+    assert_refused(&home.run(&["auth", "revoke"]), "herdr-parrot init");
+}
+
+#[test]
+fn auth_code_without_a_server_says_to_start_it() {
+    let refused = "start it with `herdr-parrot serve`";
+    assert_refused(&Home::new().run(&["auth", "code"]), refused);
+    assert_refused(&Home::initialized().run(&["auth", "code"]), refused);
+}
+
+#[test]
+fn rotate_token_is_gone() {
+    assert!(!Home::initialized().run(&["rotate-token"]).status.success());
 }
 
 // serve's startup checks
 
 #[test]
-fn serve_refuses_missing_credentials() {
-    Home::new().assert_serve_refuses("herdr-parrot init");
+fn serve_refuses_missing_state() {
+    Home::new().assert_serve_refuses("run `herdr-parrot init`");
     let home = Home::initialized();
-    fs::remove_file(home.credentials()).unwrap();
-    home.assert_serve_refuses("herdr-parrot init");
+    fs::remove_file(home.file("signing.key")).unwrap();
+    home.assert_serve_refuses("run `herdr-parrot init --force`");
+    fs::remove_file(home.file("tokens.json")).unwrap();
+    home.assert_serve_refuses("run `herdr-parrot init`");
 }
 
 #[test]
-fn serve_refuses_an_empty_token() {
-    let home = Home::initialized();
-    for content in ["token = \"\"\n", "token = \" \\t \"\n"] {
-        fs::write(home.credentials(), content).unwrap();
-        home.assert_serve_refuses("empty token");
+fn serve_refuses_malformed_state_without_quoting_it() {
+    for name in ["signing.key", "tokens.json"] {
+        let home = Home::initialized();
+        fs::write(home.file(name), "SECRET").unwrap();
+        let output = home.run(&["serve"]);
+        assert_refused(&output, name);
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("SECRET"));
     }
 }
 
 #[test]
-fn serve_refuses_unparsable_credentials_without_quoting_them() {
-    let home = Home::initialized();
-    fs::write(home.credentials(), "token = \"SECRET\n").unwrap();
-    let output = home.run(&["serve"]);
-    assert_refused(&output, "credentials");
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("SECRET"));
-}
-
-#[test]
-fn serve_refuses_credentials_open_to_group_or_others() {
-    let home = Home::initialized();
-    for loose in [0o640, 0o620, 0o604, 0o602] {
-        set_mode(&home.credentials(), loose);
-        home.assert_serve_refuses("chmod 600");
+fn serve_refuses_state_open_to_group_or_others() {
+    for name in ["signing.key", "tokens.json"] {
+        let home = Home::initialized();
+        for loose in [0o640, 0o620, 0o604, 0o602] {
+            set_mode(&home.file(name), loose);
+            home.assert_serve_refuses("chmod 600");
+        }
     }
 }
 
 #[test]
-fn serve_refuses_a_folder_that_is_not_0700() {
+fn serve_refuses_a_folder_open_to_others_or_closed_to_its_owner() {
     let home = Home::initialized();
+    // Nobody else can reach a 0500 folder, but the control socket cannot be
+    // created in it either.
     for wrong in [0o755, 0o710, 0o500] {
         set_mode(&home.folder(), wrong);
         home.assert_serve_refuses("chmod 700");
     }
     set_mode(&home.folder(), 0o700);
+}
+
+#[test]
+fn serve_refuses_to_start_without_a_public_url() {
+    let home = Home::initialized();
+    let output = finish(
+        home.command(&["serve"])
+            .env_remove("HERDR_PARROT_PUBLIC_URL"),
+    );
+    assert_refused(&output, "public_url is not set");
+}
+
+#[test]
+fn serve_refuses_a_client_host_that_could_never_match() {
+    let home = Home::initialized();
+    for bad in ["https://claude.ai", "claude.ai/x", ""] {
+        let config = format!("oauth_client_hosts = [{bad:?}]\n");
+        fs::write(home.file("config.toml"), config).unwrap();
+        home.assert_serve_refuses("oauth_client_hosts");
+    }
+}
+
+#[test]
+fn serve_prunes_expired_refresh_tokens_and_a_second_one_is_refused() {
+    let home = Home::initialized();
+    home.write_expired_refresh_token();
+    let mut child = home
+        .command(&["serve"])
+        .env("HERDR_PARROT_LISTEN", "127.0.0.1:0")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = String::new();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    while !log.contains("listening") && stderr.read_line(&mut log).unwrap() > 0 {}
+    let tokens = home.read("tokens.json");
+    let second = home.run(&["serve"]);
+    let forced = home.run(&["init", "--force"]);
+    let _ = child.kill();
+    child.wait().unwrap();
+
+    assert!(log.contains("listening"), "{log}");
+    assert_eq!(tokens.trim(), r#"{"refresh_tokens":[]}"#);
+    assert_refused(&second, "state.lock");
+    assert_refused(&forced, "state.lock");
 }
 
 #[test]
@@ -316,18 +335,24 @@ fn serve_refuses_limits_of_zero() {
 }
 
 #[test]
-fn serve_warns_only_when_no_public_host_is_configured() {
-    const WARNING: &str = "every request through a tunnel will be rejected";
-    let home = Home::initialized();
-    // "listening" is logged after the warnings, so it bounds the search.
-    let log = home.serve_log_until(&[], "listening");
-    assert!(log.contains(WARNING) && log.contains("WARN"), "{log}");
-
-    for configured in [
-        ("HERDR_PARROT_PUBLIC_URL", "https://parrot.example.com"),
-        ("HERDR_PARROT_ALLOWED_HOSTS", "[parrot.example.com]"),
+fn public_origin_is_the_normal_form_of_public_url() {
+    for written in [
+        PUBLIC_URL,
+        "https://laptop.example.ts.net/",
+        "https://Laptop.example.ts.net:443",
     ] {
-        let log = home.serve_log_until(&[configured], "listening");
-        assert!(log.contains("listening") && !log.contains(WARNING), "{log}");
+        let settings = Settings {
+            public_url: Some(written.into()),
+            ..Settings::default()
+        };
+        assert_eq!(settings.public_origin().unwrap(), PUBLIC_URL, "{written}");
     }
+    let settings = Settings {
+        public_url: Some("https://laptop.example.ts.net:8443".into()),
+        ..Settings::default()
+    };
+    assert_eq!(
+        settings.public_origin().unwrap(),
+        "https://laptop.example.ts.net:8443"
+    );
 }

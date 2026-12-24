@@ -20,7 +20,7 @@ Status values: `open` · `in-design` · `designed` · `in-progress` · `done` ·
 | EPIC001-F5: Answering agents' questions | US-06 | — | open |
 | EPIC001-F6: Organizing workspaces | US-04 | — | open |
 | EPIC001-F7: Push alerts | US-07 | — | open |
-| EPIC001-F8: OAuth sign-in with a one-time code | US-08, US-05 AC-1/AC-2, NFR-01 | [DES-002](designs/DES-002-oauth.md) | designed |
+| EPIC001-F8: OAuth sign-in with a one-time code | US-08, US-05 AC-1/AC-2, NFR-01 | [DES-002](designs/DES-002-oauth.md) | in-progress |
 | EPIC001-F9: Neovim socket discovery | US-09 | [DES-003](designs/DES-003-nvim-socket-discovery.md) | in-progress |
 
 ## EPIC001-F1 tasks
@@ -37,7 +37,12 @@ Status values: `open` · `in-design` · `designed` · `in-progress` · `done` ·
 
 ## EPIC001-F8 tasks
 
-Filled in when DES-002 is approved.
+| Task | Status |
+|------|--------|
+| T1: Discovery, `public_url` and access tokens | in-progress |
+| T2: CIMD and redirect rules | in-progress |
+| T3: `/authorize`, the sign-in code and `control.sock` | in-progress |
+| T4: `/token`, refresh families, revocation and migration | in-progress |
 
 ## EPIC001-F9 tasks
 

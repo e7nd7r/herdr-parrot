@@ -2,19 +2,21 @@
 
 A remote [Model Context Protocol](https://modelcontextprotocol.io) server for the coding agents
 running in Herdr, built with the official Rust SDK ([`rmcp`](https://crates.io/crates/rmcp)). It
-serves MCP over streamable HTTP on loopback, behind a bearer token, for a tunnel to expose over
-HTTPS.
+serves MCP over streamable HTTP on loopback, for a tunnel to expose over HTTPS. Clients sign in with
+OAuth, approved by a one-time code from the laptop's terminal.
 
 ## Quick start
 
 ```sh
 cargo install --locked --path .
-herdr-parrot init     # creates ~/.config/herdr-parrot and prints the token once
-herdr-parrot serve    # listens on 127.0.0.1:8787
+herdr-parrot init         # creates ~/.config/herdr-parrot; set public_url in its config.toml
+herdr-parrot serve        # listens on 127.0.0.1:8787
+herdr-parrot auth code    # prints the code that approves a sign-in
+herdr-parrot auth revoke  # signs every client out
 ```
 
 [docs/deploy.md](docs/deploy.md) covers the tunnel, connecting Claude Code and the Claude app, and
-rotating the token.
+signing clients out.
 
 ## Tools
 

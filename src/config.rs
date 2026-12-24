@@ -1,12 +1,11 @@
-//! Parrot's configuration folder: `config.toml` for settings and `credentials`
-//! for the token.
+//! Parrot's configuration folder and `config.toml`.
 //!
-//! The two are kept apart so that the settings can be versioned with a user's
-//! dotfiles, and the token never passes through the settings loader, where an
-//! environment variable could override it or a dump could show it.
+//! Secrets live in files of their own next to it, so that the settings can be
+//! versioned with a user's dotfiles, and no secret passes through the settings
+//! loader, where an environment variable could override it or a dump could
+//! show it.
 
 use std::{
-    fmt::{self, Write as _},
     fs::{self, File, OpenOptions},
     io::{self, Write},
     net::SocketAddr,
@@ -19,11 +18,13 @@ use figment::{
     Figment,
     providers::{Env, Format, Serialized, Toml},
 };
+use reqwest::Url;
 use serde::{Deserialize, Deserializer, Serialize};
-use subtle::ConstantTimeEq;
+
+use crate::oauth::state::{StateError, StateStore};
 
 const FOLDER_MODE: u32 = 0o700;
-const CREDENTIALS_MODE: u32 = 0o600;
+const SECRET_MODE: u32 = 0o600;
 const CONFIG_MODE: u32 = 0o644;
 
 /// The file `init` writes. It must parse to `Settings::default()`.
@@ -31,12 +32,17 @@ const DEFAULT_CONFIG: &str = r#"# Address Parrot listens on. Must be a loopback 
 listen = "127.0.0.1:8787"
 
 # Public base URL of the tunnel, https only, e.g. "https://laptop.example.ts.net".
+# Required. Clients connect to this address followed by /mcp.
 public_url = ""
 
 # Extra hostnames, e.g. a second tunnel: ["parrot.example.com"]. Loopback is
 # always allowed; a request whose Host is none of these is rejected before
 # anything else runs, which protects against DNS rebinding.
 allowed_hosts = []
+
+# Hosts whose apps may ask to sign in. Parrot fetches the app's description from
+# there, so list only hosts you trust.
+oauth_client_hosts = ["claude.ai", "claude.com"]
 
 # Longest a tool may take, in seconds.
 tool_deadline_secs = 10
@@ -55,6 +61,8 @@ pub struct Settings {
     pub public_url: Option<String>,
     /// Hostnames accepted besides loopback and the host of `public_url`.
     pub allowed_hosts: Vec<String>,
+    /// Hosts a client's metadata document may be on.
+    pub oauth_client_hosts: Vec<String>,
     /// Longest a tool may take, unless it sets its own limit.
     pub tool_deadline_secs: u64,
     /// Largest reply line accepted from Herdr, in megabytes.
@@ -67,6 +75,7 @@ impl Default for Settings {
             listen: SocketAddr::from(([127, 0, 0, 1], 8787)),
             public_url: None,
             allowed_hosts: Vec::new(),
+            oauth_client_hosts: vec!["claude.ai".into(), "claude.com".into()],
             tool_deadline_secs: 10,
             herdr_max_reply_mb: 8,
         }
@@ -91,27 +100,23 @@ impl Settings {
         if let Some(url) = &self.public_url {
             hosts.push(public_url_host(url).ok_or(ConfigError::PublicUrl)?);
         }
-        for host in &self.allowed_hosts {
-            let is_bare = host.parse::<Authority>().is_ok_and(|a| a.host() == host);
-            if !is_bare {
-                return Err(ConfigError::AllowedHost(host.clone()));
-            }
-            hosts.push(host.clone());
-        }
+        check_hostnames("allowed_hosts", &self.allowed_hosts)?;
+        hosts.extend_from_slice(&self.allowed_hosts);
         Ok(hosts)
     }
 
-    /// Problems worth a warning at startup but not a refusal.
-    #[must_use]
-    pub fn warnings(&self) -> Vec<&'static str> {
-        let mut warnings = Vec::new();
-        if self.public_url.is_none() && self.allowed_hosts.is_empty() {
-            warnings.push(
-                "neither public_url nor allowed_hosts is set: \
-                 every request through a tunnel will be rejected",
-            );
-        }
-        warnings
+    /// `public_url` in the one form used to name this server in OAuth: lowercase,
+    /// without a trailing slash or the default port.
+    ///
+    /// # Errors
+    ///
+    /// When `public_url` is not set or not a bare https origin.
+    pub fn public_origin(&self) -> Result<String, ConfigError> {
+        let url = self.public_url.as_ref().ok_or(ConfigError::NoPublicUrl)?;
+        public_url_host(url)
+            .and_then(|_| Url::parse(url).ok())
+            .map(|url| url.origin().ascii_serialization())
+            .ok_or(ConfigError::PublicUrl)
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -125,7 +130,17 @@ impl Settings {
         if self.herdr_max_reply_mb == 0 {
             return Err(ConfigError::ZeroLimit("herdr_max_reply_mb"));
         }
+        check_hostnames("oauth_client_hosts", &self.oauth_client_hosts)?;
         self.public_hosts().map(drop)
+    }
+}
+
+/// Refuses entries of `setting` that could never match a host.
+fn check_hostnames(setting: &'static str, hosts: &[String]) -> Result<(), ConfigError> {
+    let is_bare = |host: &str| host.parse::<Authority>().is_ok_and(|a| a.host() == host);
+    match hosts.iter().find(|host| !is_bare(host)) {
+        Some(host) => Err(ConfigError::Hostname(setting, host.clone())),
+        None => Ok(()),
     }
 }
 
@@ -141,66 +156,12 @@ fn public_url_host(url: &str) -> Option<String> {
     (uri.scheme_str() == Some("https") && bare).then(|| authority.host().to_owned())
 }
 
-/// The bearer token. Never empty, and never shown by `Debug`.
-#[derive(Clone)]
-pub struct Token(String);
-
-impl Token {
-    /// 32 random bytes from the operating system, as lowercase hex.
-    fn generate() -> Result<Self, ConfigError> {
-        random_hex::<32>().map(Self)
-    }
-
-    /// Whether `presented` is this token, in time that does not depend on how
-    /// much of it matches.
-    #[must_use]
-    pub fn matches(&self, presented: &[u8]) -> bool {
-        self.0.as_bytes().ct_eq(presented).into()
-    }
-
-    /// The token itself, to show to the user who created it.
-    #[must_use]
-    pub fn reveal(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Token {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Token(..)")
-    }
-}
-
-/// The on-disk form of `credentials`.
-#[derive(Deserialize)]
-struct Credentials {
-    token: String,
-}
-
-/// Why the configuration cannot be used. Messages never quote `credentials`.
+/// Why the configuration cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// The user has no home folder to keep the configuration in.
     #[error("cannot find the home folder")]
     NoHome,
-    /// `init` found an existing token.
-    #[error("{} already exists; use `herdr-parrot rotate-token` to replace the token", .0.display())]
-    AlreadyInitialized(PathBuf),
-    /// There is no token yet.
-    #[error("{} does not exist; run `herdr-parrot init`", .0.display())]
-    MissingCredentials(PathBuf),
-    /// The token is empty or only whitespace.
-    #[error("{} holds an empty token; run `herdr-parrot rotate-token`", .0.display())]
-    EmptyToken(PathBuf),
-    /// `credentials` is not in the expected format.
-    #[error("credentials file {} is not valid; run `herdr-parrot rotate-token`", .0.display())]
-    InvalidCredentials(PathBuf),
-    /// Group or others can reach `credentials`.
-    #[error("{0} is open to other users (mode {1:04o}); run `chmod 600 {0}`")]
-    LooseCredentials(String, u32),
-    /// The folder is not private to its owner.
-    #[error("{0} must have mode 0700, not {1:04o}; run `chmod 700 {0}`")]
-    FolderMode(String, u32),
     /// The listen address could be reached from other machines.
     #[error("listen must be a loopback address, not {0}")]
     NotLoopback(SocketAddr),
@@ -210,15 +171,18 @@ pub enum ConfigError {
     /// `public_url` is not a bare https origin.
     #[error("public_url must be https with a host and no path, like https://laptop.example.ts.net")]
     PublicUrl,
-    /// An `allowed_hosts` entry is not a plain hostname.
-    #[error("allowed_hosts must hold plain hostnames without scheme, port or path, not {0:?}")]
-    AllowedHost(String),
+    /// Clients could not be told where to sign in.
+    #[error("public_url is not set; put the tunnel's https address in config.toml")]
+    NoPublicUrl,
+    /// An entry of a list of hosts is not a plain hostname.
+    #[error("{0} must hold plain hostnames without scheme, port or path, not {1:?}")]
+    Hostname(&'static str, String),
     /// `config.toml` or a `HERDR_PARROT_*` variable has a bad value.
     #[error("invalid settings: {0}")]
     Settings(Box<figment::Error>),
-    /// The operating system gave no random bytes.
-    #[error("cannot generate random bytes: {0}")]
-    Random(getrandom::Error),
+    /// The state files cannot be used.
+    #[error(transparent)]
+    State(#[from] StateError),
     /// A file operation failed.
     #[error("{}: {source}", .path.display())]
     Io {
@@ -234,7 +198,7 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> ConfigError {
     move |source| ConfigError::Io { path, source }
 }
 
-/// The folder that holds `config.toml` and `credentials`.
+/// The folder that holds `config.toml` and the state files.
 #[derive(Debug, Clone)]
 pub struct ConfigDir(PathBuf);
 
@@ -258,22 +222,21 @@ impl ConfigDir {
         Self(path.into())
     }
 
-    fn credentials(&self) -> PathBuf {
-        self.0.join("credentials")
+    /// Where the folder is.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
     }
 
-    /// Creates the folder, a default `config.toml` if there is none, and
-    /// `credentials` with a new token.
+    /// Creates the folder, a default `config.toml` if there is none, and new
+    /// state files. With `force`, replaces the state, which signs every client
+    /// out, and deletes what is left of the static token.
     ///
     /// # Errors
     ///
-    /// When `credentials` already exists, or a file cannot be written.
-    pub fn init(&self) -> Result<Token, ConfigError> {
-        let credentials = self.credentials();
-        // Not `exists()`, which reports a dangling link as absent.
-        if credentials.symlink_metadata().is_ok() {
-            return Err(ConfigError::AlreadyInitialized(credentials));
-        }
+    /// When there is state already and `force` is false, when a server is using
+    /// it, or when a file cannot be written.
+    pub fn init(&self, force: bool) -> Result<(), ConfigError> {
         fs::create_dir_all(&self.0).map_err(io_error(&self.0))?;
         // Set explicitly: the folder may predate Parrot, and the umask applies
         // to a mode given at creation.
@@ -294,63 +257,7 @@ impl ConfigDir {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(io_error(&config)(e)),
         }
-        self.write_new_token()
-    }
-
-    /// Replaces the token; the old one stops working at once.
-    ///
-    /// # Errors
-    ///
-    /// When there is no `credentials` yet, or it cannot be replaced.
-    pub fn rotate_token(&self) -> Result<Token, ConfigError> {
-        let credentials = self.credentials();
-        if credentials.symlink_metadata().is_err() {
-            return Err(ConfigError::MissingCredentials(credentials));
-        }
-        self.write_new_token()
-    }
-
-    fn write_new_token(&self) -> Result<Token, ConfigError> {
-        let token = Token::generate()?;
-        // The token is hex, so it needs no escaping inside a TOML string.
-        let content = format!(
-            "# Secret: never commit or share this file.\ntoken = \"{}\"\n",
-            token.reveal()
-        );
-        self.write_credentials(content.as_bytes())?;
-        Ok(token)
-    }
-
-    /// Writes `credentials` so that a reader sees the old content or the new,
-    /// never a mix, and never with looser permissions.
-    fn write_credentials(&self, content: &[u8]) -> Result<(), ConfigError> {
-        let target = self.credentials();
-        let temporary = self.0.join(format!(".credentials.{}", random_hex::<8>()?));
-        // `create_new` fails on anything already at the path, links included,
-        // so a planted link is never followed.
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(CREDENTIALS_MODE)
-            .open(&temporary)
-            .map_err(io_error(&temporary))?;
-        let replaced = file
-            .write_all(content)
-            .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&temporary, &target));
-        if let Err(e) = replaced {
-            let _ = fs::remove_file(&temporary);
-            return Err(io_error(&target)(e));
-        }
-        // The rename lives in the folder, so the folder must reach the disk too.
-        // Some filesystems cannot sync a folder. The old token is already gone
-        // by now, so failing here would keep the new one from the user.
-        if let Err(error) = File::open(&self.0).and_then(|folder| folder.sync_all()) {
-            tracing::warn!(
-                %error,
-                "the new token is in place, but a power failure right now could undo it"
-            );
-        }
+        StateStore::open(&self.0)?.initialize(force)?;
         Ok(())
     }
 
@@ -368,71 +275,40 @@ impl ConfigDir {
         settings.validate()?;
         Ok(settings)
     }
-
-    /// Checks that only the owner can reach the token and that there is one.
-    ///
-    /// # Errors
-    ///
-    /// When permissions are loose, or `credentials` is missing or unusable.
-    pub fn check_credentials(&self) -> Result<(), ConfigError> {
-        let path = self.credentials();
-        let mode_of = |path: &Path| match fs::metadata(path) {
-            Ok(metadata) => Ok(metadata.permissions().mode() & 0o777),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                Err(ConfigError::MissingCredentials(self.credentials()))
-            }
-            Err(e) => Err(io_error(path)(e)),
-        };
-        let folder_mode = mode_of(&self.0)?;
-        if folder_mode != FOLDER_MODE {
-            return Err(ConfigError::FolderMode(
-                self.0.display().to_string(),
-                folder_mode,
-            ));
-        }
-        let mode = mode_of(&path)?;
-        if mode & 0o077 != 0 {
-            return Err(ConfigError::LooseCredentials(
-                path.display().to_string(),
-                mode,
-            ));
-        }
-        let content = fs::read_to_string(&path).map_err(io_error(&path))?;
-        parse_token(&content, &path).map(drop)
-    }
-
-    /// Reads the current token without blocking the runtime.
-    ///
-    /// # Errors
-    ///
-    /// When `credentials` cannot be read or holds no usable token.
-    pub async fn read_token(&self) -> Result<Token, ConfigError> {
-        let path = self.credentials();
-        let content = tokio::fs::read_to_string(&path)
-            .await
-            .map_err(io_error(&path))?;
-        parse_token(&content, &path)
-    }
 }
 
-fn parse_token(content: &str, path: &Path) -> Result<Token, ConfigError> {
-    // The parser's error quotes the offending line, which may hold the token.
-    let Ok(Credentials { token }) = toml::from_str(content) else {
-        return Err(ConfigError::InvalidCredentials(path.to_owned()));
-    };
-    let token = token.trim();
-    if token.is_empty() {
-        return Err(ConfigError::EmptyToken(path.to_owned()));
+/// Replaces `folder/name` with a file only its owner can reach, so that a
+/// reader sees the old content or the new, never a mix.
+///
+/// # Errors
+///
+/// When the new content is not in place; the old one then still is.
+pub(crate) fn write_private(folder: &Path, name: &str, content: &[u8]) -> io::Result<()> {
+    let random = getrandom::u64().map_err(io::Error::other)?;
+    let temporary = folder.join(format!(".{name}.{random:016x}"));
+    // `create_new` fails on anything already at the path, links included, so a
+    // planted link is never followed.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(SECRET_MODE)
+        .open(&temporary)?;
+    let replaced = file
+        .write_all(content)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&temporary, folder.join(name)));
+    if let Err(e) = replaced {
+        let _ = fs::remove_file(&temporary);
+        return Err(e);
     }
-    Ok(Token(token.to_owned()))
-}
-
-fn random_hex<const BYTES: usize>() -> Result<String, ConfigError> {
-    let mut bytes = [0; BYTES];
-    getrandom::fill(&mut bytes).map_err(ConfigError::Random)?;
-    let mut hex = String::with_capacity(BYTES * 2);
-    for byte in bytes {
-        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    // The rename lives in the folder, so the folder must reach the disk too.
+    // Some filesystems cannot sync a folder. The new content is already in
+    // effect by now, so reporting a failure would be wrong.
+    if let Err(error) = File::open(folder).and_then(|folder| folder.sync_all()) {
+        tracing::warn!(
+            %error,
+            "{name} is in place, but a power failure right now could undo it"
+        );
     }
-    Ok(hex)
+    Ok(())
 }

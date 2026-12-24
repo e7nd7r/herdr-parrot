@@ -8,6 +8,13 @@ use herdr_parrot::{
     config::{ConfigDir, Settings},
     herdr::HerdrClient,
     http::router,
+    oauth::{
+        OAuth,
+        access::{self, AccessClaims, ServerIdentity, SigningKey},
+        cimd::ClientDocuments,
+        state::StateStore,
+        unix_now,
+    },
 };
 use serde_json::json;
 use support::{
@@ -18,13 +25,15 @@ use support::{
 use tokio::{net::TcpListener, task::JoinHandle};
 
 const HOST: (&str, &str) = ("Host", "localhost");
+const PUBLIC_URL: &str = "https://laptop.example.ts.net";
+const CHALLENGE: &str = "Bearer resource_metadata=\"https://laptop.example.ts.net/.well-known/oauth-protected-resource/mcp\"";
 /// Every tool the server offers.
 const TOOLS: [&str; 1] = ["parrot_status"];
 
 /// The endpoint on a free loopback port, in front of a fake Herdr.
 struct Endpoint {
     addr: SocketAddr,
-    config: ConfigDir,
+    oauth: OAuth,
     folder: TempDir,
     bearer: String,
     herdr: FakeHerdr,
@@ -35,7 +44,8 @@ impl Endpoint {
     async fn start() -> Self {
         let folder = TempDir::new().unwrap();
         let config = ConfigDir::new(folder.path());
-        let bearer = format!("Bearer {}", config.init().unwrap().reveal());
+        config.init(false).unwrap();
+        let bearer = format!("Bearer {}", token_for(&folder, |_| {}));
         let herdr = FakeHerdr::start(|request| {
             Reply::Result(match request["method"].as_str() {
                 Some("ping") => json!({ "version": "0.7.5", "protocol": 17 }),
@@ -48,13 +58,20 @@ impl Endpoint {
             allowed_hosts: vec!["parrot.example.com".into()],
             ..Settings::default()
         };
-        let app = router(config.clone(), &settings, HerdrClient::new(herdr.socket())).unwrap();
+        let oauth = OAuth::new(
+            StateStore::open(folder.path()).unwrap(),
+            ServerIdentity::from_public_url(&settings.public_origin().unwrap()),
+            ClientDocuments::new(settings.oauth_client_hosts.clone()).unwrap(),
+        );
+        let app = router(oauth.clone(), &settings, HerdrClient::new(herdr.socket()))
+            .unwrap()
+            .into_make_service_with_connect_info::<SocketAddr>();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             addr,
-            config,
+            oauth,
             folder,
             bearer,
             herdr,
@@ -62,8 +79,8 @@ impl Endpoint {
         }
     }
 
-    fn credentials(&self) -> std::path::PathBuf {
-        self.folder.path().join("credentials")
+    fn signing_key(&self) -> std::path::PathBuf {
+        self.folder.path().join("signing.key")
     }
 
     async fn status(&self, headers: &[(&str, &str)]) -> Response {
@@ -88,9 +105,19 @@ impl Drop for Endpoint {
     }
 }
 
+/// A token signed with the key in `folder`, its claims altered by `change`.
+fn token_for(folder: &TempDir, change: impl FnOnce(&mut AccessClaims)) -> String {
+    let key = fs::read_to_string(folder.path().join("signing.key")).unwrap();
+    let key = SigningKey::from_hex(key.trim()).unwrap();
+    let identity = ServerIdentity::from_public_url(PUBLIC_URL);
+    let mut claims = AccessClaims::new(&identity, "https://claude.ai/client", unix_now());
+    change(&mut claims);
+    access::sign(&key, &claims)
+}
+
 fn assert_unauthorized(response: &Response) {
     assert_eq!(response.status, 401, "{response:?}");
-    assert_eq!(response.header("www-authenticate"), Some("Bearer"));
+    assert_eq!(response.header("www-authenticate"), Some(CHALLENGE));
     assert_eq!(response.body, "unauthorized");
 }
 
@@ -121,11 +148,18 @@ async fn every_tool_is_refused_without_the_right_token() {
         "Bearer ".to_owned(),
         String::new(),
     ];
+    let altered =
+        |change: fn(&mut AccessClaims)| format!("Bearer {}", token_for(&endpoint.folder, change));
     let wrong = [
         format!("Bearer {}", "0".repeat(64)),
-        format!("Bearer {}", &token[..63]),
+        format!("Bearer {}", &token[..token.len() - 1]),
         format!("Bearer {token}0"),
         format!("Bearer {}", token.to_uppercase()),
+        format!("Bearer {}", "a".repeat(5000)),
+        altered(|claims| claims.exp = unix_now()),
+        altered(|claims| claims.iat = unix_now() + 60),
+        altered(|claims| claims.iss = "https://other.example".into()),
+        altered(|claims| claims.aud = "https://other.example/mcp".into()),
     ];
 
     for tool in TOOLS {
@@ -164,37 +198,30 @@ async fn the_tool_list_under_test_is_complete() {
 }
 
 #[tokio::test]
-async fn a_rotated_token_applies_to_the_next_request() {
+async fn revoking_applies_to_the_next_request() {
     let endpoint = Endpoint::start().await;
-    let rotated = format!(
-        "Bearer {}",
-        endpoint.config.rotate_token().unwrap().reveal()
-    );
+    assert_eq!(endpoint.status_as(&endpoint.bearer).await.status, 200);
+    endpoint.oauth.revoke_all().await.unwrap();
 
     assert_unauthorized(&endpoint.status_as(&endpoint.bearer).await);
-    assert_eq!(endpoint.status_as(&rotated).await.status, 200);
+    let new = format!("Bearer {}", token_for(&endpoint.folder, |_| {}));
+    assert_eq!(endpoint.status_as(&new).await.status, 200);
 }
 
 #[tokio::test]
-async fn emptied_or_unreadable_credentials_refuse_everyone() {
+async fn an_emptied_or_unreadable_signing_key_refuses_everyone() {
     let endpoint = Endpoint::start().await;
-    let path = endpoint.credentials();
-    let refuse_everyone = async |case: &str| {
-        for value in [endpoint.bearer.as_str(), "Bearer ", "Bearer", "Bearer  "] {
-            let response = endpoint.status_as(value).await;
-            assert_eq!(response.status, 401, "{case}, {value:?}: {response:?}");
-        }
-    };
-
-    for content in ["", "token = \"\"\n", "token = \"  \"\n", "garbage"] {
+    let path = endpoint.signing_key();
+    let key = fs::read(&path).unwrap();
+    for content in ["", "  \n", "garbage", &"0".repeat(63)] {
         fs::write(&path, content).unwrap();
-        refuse_everyone(content).await;
+        assert_unauthorized(&endpoint.status_as(&endpoint.bearer).await);
     }
-    endpoint.config.rotate_token().unwrap();
+    fs::write(&path, key).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
-    refuse_everyone("unreadable").await;
+    assert_unauthorized(&endpoint.status_as(&endpoint.bearer).await);
     fs::remove_file(&path).unwrap();
-    refuse_everyone("missing").await;
+    assert_unauthorized(&endpoint.status_as(&endpoint.bearer).await);
     endpoint.assert_herdr_untouched();
 }
 

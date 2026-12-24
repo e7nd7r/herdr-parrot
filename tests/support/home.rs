@@ -8,7 +8,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+use herdr_parrot::oauth::{
+    access::{self, AccessClaims, ServerIdentity, SigningKey},
+    unix_now,
+};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
 use super::TempDir;
+
+/// The public URL every command runs with.
+pub const PUBLIC_URL: &str = "https://laptop.example.ts.net";
+/// A client that has signed in.
+pub const CLIENT: &str = "https://claude.ai/oauth/claude-code-client-metadata";
 
 /// A home folder whose `.config/herdr-parrot` the binary uses.
 pub struct Home(TempDir);
@@ -32,9 +44,45 @@ impl Home {
         self.0.path().join(".config/herdr-parrot")
     }
 
-    /// The credentials file.
-    pub fn credentials(&self) -> PathBuf {
-        self.folder().join("credentials")
+    /// The file `name` in the configuration folder.
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.folder().join(name)
+    }
+
+    /// The content of [`Home::file`].
+    pub fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.file(name)).unwrap()
+    }
+
+    /// An access token as `serve` issues them, signed with the current key.
+    pub fn access_token(&self) -> String {
+        let key = SigningKey::from_hex(self.read("signing.key").trim()).unwrap();
+        let identity = ServerIdentity::from_public_url(PUBLIC_URL);
+        access::sign(&key, &AccessClaims::new(&identity, CLIENT, unix_now()))
+    }
+
+    /// Makes `token` the only refresh token.
+    pub fn write_refresh_token(&self, token: &str) {
+        self.write_refresh_entry(token, unix_now() + 3600);
+    }
+
+    /// Makes an expired token the only refresh token.
+    pub fn write_expired_refresh_token(&self) {
+        self.write_refresh_entry("expired", unix_now() - 1);
+    }
+
+    fn write_refresh_entry(&self, token: &str, expires_at: u64) {
+        let sha256 = Sha256::digest(token)
+            .iter()
+            .fold(String::new(), |hex, byte| format!("{hex}{byte:02x}"));
+        let tokens = json!({ "refresh_tokens": [{
+            "sha256": sha256,
+            "family": "0".repeat(32),
+            "client_id": CLIENT,
+            "expires_at": expires_at,
+            "rotated": false,
+        }] });
+        fs::write(self.file("tokens.json"), tokens.to_string()).unwrap();
     }
 
     /// The binary with `args`, not started yet.
@@ -44,6 +92,7 @@ impl Home {
         command
             .env_clear()
             .env("HOME", self.0.path())
+            .env("HERDR_PARROT_PUBLIC_URL", PUBLIC_URL)
             .args(args)
             .stdin(Stdio::null());
         command
@@ -78,11 +127,4 @@ pub fn finish(command: &mut Command) -> Output {
         thread::sleep(Duration::from_millis(5));
     }
     child.wait_with_output().unwrap()
-}
-
-/// The token stored in `credentials`.
-pub fn token_in(credentials: &Path) -> String {
-    let text = fs::read_to_string(credentials).unwrap();
-    let table: toml::Table = text.parse().unwrap();
-    table["token"].as_str().unwrap().to_owned()
 }

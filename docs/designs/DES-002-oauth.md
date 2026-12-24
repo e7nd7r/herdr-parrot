@@ -18,6 +18,9 @@ supersedes: []
 changelog:
   - 2026-12-22 (v1): Initial draft from review round 1 of DES-001; revised in review round 2 (CIMD instead of a pre-registered client, loopback redirects, public_url, single writer, refresh families); final pass (Claude Code's CIMD confirmed, redirect host and loopback warning on the consent page)
   - 2026-12-23 (v1): OAuth state split by content: `signing.key` and `tokens.json` replace `credentials`, lock renamed `state.lock`
+  - 2026-12-23 (v1): Startup checks clarified during implementation: the folder is refused for any group or other permission bit instead of "not 0700", since stricter modes expose nothing (a write that fails for lack of owner permission says so); the hint is `init --force` when either state file exists, since plain `init` refuses then
+  - 2026-12-23 (v1): Abuse limits tightened after code review: an IPv6 /64 counts as one address, `GET /authorize` is limited, limiters and concurrent fetches are capped, and failed fetches are remembered for 1 minute
+  - 2026-12-23 (v1): Second code review: a full limiter forgets the address with the oldest last request instead of refusing new ones; expired refresh tokens are dropped on every write, and a rotated token presented after it expires gets `invalid_grant` without revoking its family
 ---
 
 # DES-002: OAuth — sign in Claude clients with a one-time code
@@ -210,9 +213,10 @@ Changes only on `init` and on `auth revoke` (which rotates it).
 ]}
 ```
 
-Changes on every refresh rotation, family revocation, revoke and startup
-prune. No client secrets and no sign-in code are stored anywhere: CIMD
-clients are public, and the sign-in code exists only in `serve`'s memory.
+Changes on every new sign-in, refresh rotation, family revocation, revoke and
+startup prune. Every write also drops expired entries. No client secrets and
+no sign-in code are stored anywhere: CIMD clients are public, and the sign-in
+code exists only in `serve`'s memory.
 
 **Single writer.** While `serve` runs it holds an exclusive lock on
 `state.lock` (`std::fs::File::try_lock`, stable since Rust 1.89) for its
@@ -224,12 +228,17 @@ hold the lock while writing the files. Two writers never interleave, so a revoke
 by a concurrent refresh.
 
 **Startup.** `serve` refuses to start, naming the fix, when:
-- `signing.key` or `tokens.json` is missing or malformed: "run
+- `signing.key` and `tokens.json` are both missing: "run
   `herdr-parrot init`";
-- either file is readable or writable by group or others, or the folder is
-  not 0700 (DES-001's ssh-style rule);
+- one of them is missing, or either is malformed: "run
+  `herdr-parrot init --force`", because plain `init` refuses when either file
+  exists. Every client must then sign in again;
+- either file or the folder has any group or other permission bit (DES-001's
+  ssh-style rule). A stricter folder mode such as 0500 exposes nothing, so it
+  is accepted here; writes then fail with an error that names the folder and
+  says it needs owner write permission;
 - a `credentials` file from the first iteration is still there: "run
-  `herdr-parrot init --force`".
+  `herdr-parrot init --force`". This is checked before missing files.
 
 Then it prunes expired entries from `tokens.json` and starts listening.
 Nothing reads `credentials` or a static `token` any more, so a leftover
@@ -260,8 +269,12 @@ Fetching it is an outbound request, hardened against SSRF:
 - Body capped at 64 KB; the response must be `200` JSON.
 - The document must contain `client_id` equal to the URL and a non-empty
   `redirect_uris`; `client_name` is optional and only ever shown HTML-escaped.
+- At most 4 fetches run at once. A request waits up to 3 seconds for a slot,
+  then gets an error page.
 - Cached per URL in memory for its `Cache-Control: max-age`, at most 24 hours,
-  default 1 hour. A failed fetch is not cached.
+  default 1 hour. A failed fetch is remembered for 1 minute, so a failing URL
+  is not requested again and again. Past 1,000 cache entries, new failures are
+  not remembered.
 
 ### Redirect URIs
 
@@ -305,12 +318,18 @@ The authorization code stays bound to the exact `redirect_uri` sent to
   takes a `tokio::sync::Mutex` around check-and-increment, so parallel guesses
   are serialized and at most 5 are ever checked; at 5 failures the code is
   discarded. A correct code is compared in constant time and discarded on use.
-- **Rate limit.** At most 5 `POST /authorize` per client IP per 10 minutes;
-  beyond that, `429` without checking or counting the guess. The client IP is
-  the right-most `X-Forwarded-For` entry when the TCP peer is loopback (the
-  tunnel), otherwise the peer address. Someone who knows the URL can still
-  burn a pending code from many addresses; that only costs the user a new
-  `auth code`.
+- **Rate limit.** At most 5 `POST /authorize` per client address per 10
+  minutes; beyond that, `429` without checking or counting the guess.
+  `GET /authorize` has its own limit of 30, checked before any fetch. An IPv6
+  /64 counts as one address, because one subscriber can use any address in it.
+  Each limiter remembers at most 10,000 addresses; when full, it forgets the
+  one whose last request is oldest. This does not weaken the protection against
+  guessing, which comes from the 5-failure cap on the code whatever the
+  address, while refusing new addresses would let anyone with enough of them
+  lock the owner out of sign-in. The client IP is the right-most
+  `X-Forwarded-For` entry when the TCP peer is loopback (the tunnel), otherwise
+  the peer address. Someone who knows the URL can still burn a pending code
+  from many addresses; that only costs the user a new `auth code`.
 - On success the browser is redirected to
   `redirect_uri?code=<authorization code>&state=<state>&iss=<public_url>`.
 - **Authorization codes**: 32 random bytes, in memory only, single use, valid
@@ -334,7 +353,8 @@ refresh token. Every response carries `Cache-Control: no-store`.
   marked `rotated` and a new entry in the same family is added (one atomic
   write); an entry that is **already rotated** means the token was reused,
   so the **whole family is deleted** and the request fails with
-  `invalid_grant`.
+  `invalid_grant`. A rotated token presented after it expires also gets
+  `invalid_grant`, but its family is not revoked.
 - Success: `{"access_token":"…","token_type":"Bearer","expires_in":3600,"refresh_token":"…"}`.
 - Errors follow RFC 6749 §5.2 / OAuth 2.1: `invalid_request`, `invalid_grant`,
   `unsupported_grant_type`, `invalid_client` (unknown or mismatched
@@ -490,7 +510,9 @@ tests/
   revoked), refresh rotation, refresh reuse (family revoked), a revoke racing
   a refresh (the token stays revoked), `auth revoke` emptying `tokens.json`
   and rotating `signing.key`, pruning at startup, `serve` refusing a loose
-  mode on either file or the folder, `serve` refusing a leftover
+  mode on either file or the folder, a write into a folder without owner write
+  permission naming the folder, the `init` hint when both files are missing and
+  the `init --force` hint when either exists, `serve` refusing a leftover
   `credentials` with the `init --force` hint, and `init --force` writing both
   files and deleting `credentials`; an end-to-end test runs the whole flow in
   process.
@@ -504,15 +526,17 @@ tests/
 | How do clients authenticate? | Built-in OAuth 2.1, replacing the static token in the second iteration | Static headers are not guaranteed on claude.ai; one auth path. → ADR-004 |
 | How do clients register? | Client ID Metadata Documents; public clients (`none`) | Supported by default by Claude; pre-registration needs Anthropic's approval; DCR is deprecated. |
 | Which CIMD hosts? | `oauth_client_hosts`, default `claude.ai`, `claude.com` | Limits outbound fetches to known clients. |
-| How is the CIMD fetch hardened? | https only, no redirects, no proxy, 3 s, 64 KB, resolver drops non-public addresses, cache with TTL | The fetch target is chosen by whoever calls `/authorize`. |
+| How is the CIMD fetch hardened? | https only, no redirects, no proxy, 3 s, 64 KB, resolver drops non-public addresses, cache with TTL (failures: 1 minute), 4 fetches at once | The fetch target is chosen by whoever calls `/authorize`. |
 | Allowed redirect URIs? | Listed in the client's document, and either the two claude.ai/claude.com callbacks (exact) or loopback `http` on any port | Claude app and Claude Code callbacks; RFC 8252 for loopback. |
 | Where do issuer, resource and audience come from? | `public_url` in `config.toml`, never `Host` | Tunnels choose what `Host` to forward, and loopback speaks plain HTTP. |
 | How is sign-in approved? | A one-time code from `herdr-parrot auth code`, single use, 5 minutes, 5 checked attempts | Only someone at the laptop can approve; no auto-approval. |
 | Where is OAuth state stored? | `signing.key` and `tokens.json`, both 0600; `credentials` retired | Each file holds one kind of state; with CIMD there are no client credentials. |
+| Which folder modes are refused? | Any group or other permission bit; stricter than 0700 is accepted, and a write that needs owner permission says so | Only access by others exposes the secrets. |
+| Which hint for missing or malformed state? | `init` when both files are missing, `init --force` when either exists | Plain `init` refuses when either file exists, so its hint would lead nowhere. |
 | Who writes the state files? | `serve` alone while it runs (`state.lock` + mutex); the CLI goes through `control.sock` | Atomic rename prevents torn files, not lost updates. |
-| Brute force on the sign-in code? | Mutex around check-and-increment; 5 attempts; 5 POSTs per IP per 10 minutes | Parallel guesses cannot exceed the limit; burning the code needs many addresses. |
+| Brute force on the sign-in code? | Mutex around check-and-increment; 5 attempts; 5 POSTs per address (IPv6: per /64) per 10 minutes | Parallel guesses cannot exceed the limit; burning the code needs many addresses. |
 | Access tokens? | HMAC-SHA256, 1 hour, `iss`/`aud`/`client_id`, MAC checked first with `verify_slice`, no skew | Nothing on disk; constant time; issuer and verifier share a clock. |
-| Refresh tokens? | 30 days, SHA-256 stored, rotated in families; reuse revokes the family; pruned at startup; no grace window | Detects stolen tokens; the file does not grow. |
+| Refresh tokens? | 30 days, SHA-256 stored, rotated in families; reuse before expiry revokes the family; expired ones dropped at startup and on every write; no grace window | Detects stolen tokens; the file does not grow. |
 | Reused authorization code? | Refused, and its family revoked | OAuth 2.1 §4.1.3. |
 | `POST /authorize`? | Re-validates everything; page framed nowhere, never cached, names client and server | No trust in echoed fields; no clickjacking; the user sees what they approve. |
 | Moving from the static token? | `serve` refuses the old format and says to run `init --force`; the static-token code is deleted | A leftover token can never authenticate. |
