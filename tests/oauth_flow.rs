@@ -660,6 +660,38 @@ async fn opening_the_page_is_limited_per_address_before_any_fetch() {
     assert_approved(&app.approve_from("203.0.113.1", &params, &code).await);
 }
 
+#[tokio::test]
+async fn every_sign_in_request_logs_the_derived_client_address() {
+    let app = App::start().await;
+    let params = app.authorize_params("app", HOSTED);
+    let page = format!("/authorize?{}", encode(&params));
+    // The log is shared by every test here, so these addresses are used nowhere else.
+    let forwarded = "192.0.2.66, 192.0.2.1";
+    let headers = [HOST, ("X-Forwarded-For", forwarded)];
+    let shown = send(app.addr, "GET", &page, &headers, "").await.unwrap();
+    assert_page(&shown, 200);
+    for status in [403, 403, 403, 403, 403, 429] {
+        assert_page(&app.approve_from(forwarded, &params, WRONG).await, status);
+    }
+    assert_page(&app.show_page(&params).await, 200);
+
+    let log = log().text();
+    let lines = |method: &str, client: &str, forwarded: bool| {
+        let start = format!("method=\"{method}\" client={client} peer=127.0.0.1:");
+        let end = format!(" forwarded={forwarded}");
+        log.lines()
+            .filter(|line| line.contains("DEBUG") && line.contains("sign-in client address"))
+            .filter(|line| line.contains(&start) && line.ends_with(&end))
+            .count()
+    };
+    assert_eq!(lines("GET", "192.0.2.1", true), 1, "{log}");
+    // The refused sixth attempt included.
+    assert_eq!(lines("POST", "192.0.2.1", true), 6, "{log}");
+    assert!(lines("GET", "127.0.0.1", false) >= 1, "{log}");
+    assert!(!log.contains("192.0.2.66"), "a claimed address was logged");
+    assert!(!log.contains(WRONG), "a typed code was logged");
+}
+
 // The token endpoint
 
 #[tokio::test]

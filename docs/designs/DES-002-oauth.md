@@ -21,6 +21,7 @@ changelog:
   - 2026-12-23 (v1): Startup checks clarified during implementation: the folder is refused for any group or other permission bit instead of "not 0700", since stricter modes expose nothing (a write that fails for lack of owner permission says so); the hint is `init --force` when either state file exists, since plain `init` refuses then
   - 2026-12-23 (v1): Abuse limits tightened after code review: an IPv6 /64 counts as one address, `GET /authorize` is limited, limiters and concurrent fetches are capped, and failed fetches are remembered for 1 minute
   - 2026-12-23 (v1): Second code review: a full limiter forgets the address with the oldest last request instead of refusing new ones; expired refresh tokens are dropped on every write, and a rotated token presented after it expires gets `invalid_grant` without revoking its family
+  - 2026-12-23 (v1): Client address logging: at `debug`, `/authorize` requests also log the derived client address, to show whether the tunnel passes it on
 ---
 
 # DES-002: OAuth — sign in Claude clients with a one-time code
@@ -384,7 +385,9 @@ Tokens are never stored.
 Never logged: authorization codes, sign-in codes, access or refresh tokens,
 `Authorization` headers, client documents. One line per OAuth request: path,
 outcome (`issued`, `refused`, `rate-limited`), duration; one line per CIMD
-fetch: host, outcome.
+fetch: host, outcome. At `debug`, each `/authorize` request also logs the
+derived client address, the peer address and whether `X-Forwarded-For` was
+present; never the header's other entries.
 
 ---
 
