@@ -3,9 +3,9 @@
 
 mod auth;
 mod guard;
+mod headers;
 
 use std::{
-    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,7 +15,12 @@ use axum::{Router, extract::Request, middleware, middleware::Next, response::Res
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+    sync::oneshot,
+    time::sleep,
+};
 
 use crate::{
     Parrot,
@@ -31,8 +36,18 @@ use crate::{
     },
 };
 use guard::AllowedHosts;
+use headers::{Peer, TimedListener, track_requests};
 
-/// Checks the configuration, then serves until Ctrl-C.
+/// Longest text from a request shown in the log, in characters.
+const MAX_LOGGED: usize = 200;
+/// Longest a client may take to send a request's headers.
+const HEADER_LIMIT: Duration = Duration::from_secs(10);
+/// Longest wait for requests in flight once told to stop. Must stay below the
+/// `ExitTimeOut` in the `LaunchAgent`, or launchd kills the process first.
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
+
+/// Checks the configuration, then serves until Ctrl-C or SIGTERM. Requests in
+/// flight then get [`DRAIN_LIMIT`] to finish.
 ///
 /// # Errors
 ///
@@ -57,11 +72,25 @@ pub async fn serve(config: ConfigDir) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot listen on {}", settings.listen))?;
     tracing::info!("listening on http://{}", listener.local_addr()?);
-    let app = app.into_make_service_with_connect_info::<SocketAddr>();
-    // Dropping the losing branch closes and removes the control socket.
+    let listener = TimedListener {
+        listener,
+        limit: HEADER_LIMIT,
+    };
+    let app = app
+        .layer(middleware::from_fn(track_requests))
+        .into_make_service_with_connect_info::<Peer>();
+    let (stopping, drain_started) = oneshot::channel();
+    let stop = async {
+        told_to_stop().await;
+        let _ = stopping.send(());
+    };
+    // Dropping the losing branches closes and removes the control socket.
     tokio::select! {
-        served = axum::serve(listener, app).with_graceful_shutdown(interrupted()) => served?,
+        served = axum::serve(listener, app).with_graceful_shutdown(stop) => served?,
         () = control.run(oauth) => {}
+        () = overdue(drain_started) => {
+            tracing::warn!("stopping with requests unfinished after {DRAIN_LIMIT:?}");
+        }
     }
     Ok(())
 }
@@ -113,12 +142,12 @@ pub fn router(
 /// they can carry credentials.
 async fn log_request(request: Request, next: Next) -> Response {
     let started = Instant::now();
-    let method = request.method().clone();
-    let path = request.uri().path().to_owned();
+    let method = logged(request.method().as_str().as_bytes());
+    let path = logged(request.uri().path().as_bytes());
     let response = next.run(request).await;
     tracing::info!(
         %method,
-        path,
+        %path,
         status = response.status().as_u16(),
         duration_ms = started.elapsed().as_millis(),
         outcome = response.extensions().get::<Outcome>().map(|outcome| outcome.0),
@@ -127,11 +156,46 @@ async fn log_request(request: Request, next: Next) -> Response {
     response
 }
 
-async fn interrupted() {
-    if let Err(e) = tokio::signal::ctrl_c().await {
-        // Returning would stop the server; without the handler, Ctrl-C still
-        // ends the process the default way.
-        tracing::error!("cannot listen for Ctrl-C: {e}");
+/// Text from a request as the log shows it: quoted, and cut after
+/// [`MAX_LOGGED`] characters. Strangers choose it, so without a limit they could
+/// flush everything else out of the log with few requests. The cut comes after
+/// escaping, which makes some bytes four times as long.
+fn logged(text: &[u8]) -> String {
+    let mut escaped = text.escape_ascii().map(char::from);
+    let mut shown: String = escaped.by_ref().take(MAX_LOGGED).collect();
+    if escaped.next().is_some() {
+        shown += "...[cut]";
+    }
+    format!("\"{shown}\"")
+}
+
+/// Ends [`DRAIN_LIMIT`] after `drain_started`.
+async fn overdue(drain_started: oneshot::Receiver<()>) {
+    if drain_started.await.is_err() {
+        // The server ended by itself, which another branch reports.
         std::future::pending::<()>().await;
+    }
+    sleep(DRAIN_LIMIT).await;
+}
+
+/// Ends on Ctrl-C, or on SIGTERM, which is how service managers stop a process.
+async fn told_to_stop() {
+    tokio::select! {
+        () = received(SignalKind::interrupt()) => {}
+        () = received(SignalKind::terminate()) => {}
+    }
+}
+
+async fn received(kind: SignalKind) {
+    match signal(kind) {
+        Ok(mut signals) => {
+            signals.recv().await;
+        }
+        Err(e) => {
+            // Returning would stop the server; without the handler, the signal
+            // still ends the process the default way.
+            tracing::error!("cannot listen for signal {}: {e}", kind.as_raw_value());
+            std::future::pending::<()>().await;
+        }
     }
 }

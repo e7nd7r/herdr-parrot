@@ -5,10 +5,13 @@ in front of it provides public HTTPS. Clients sign in with OAuth, and you
 approve each sign-in with a code from the laptop's terminal. Whoever is signed
 in can type into your agents.
 
+The `just` commands below run from the root of this repository and need
+[`just`](https://just.systems) (`brew install just`).
+
 ## 1. Install
 
 ```sh
-cargo install --locked --path .
+just install
 herdr-parrot init
 ```
 
@@ -51,6 +54,10 @@ Parrot answers only to this host, to the names in `allowed_hosts` and to
 loopback. A second tunnel goes in `allowed_hosts`, as a hostname without
 scheme or port.
 
+The Funnel is not part of the LaunchAgent in step 4. With `--bg`, Tailscale
+remembers it and brings it back after a reboot, whether or not Parrot runs, and
+stopping the LaunchAgent does not turn it off.
+
 Any setting can be overridden for one run with an environment variable, for
 example `HERDR_PARROT_LISTEN=127.0.0.1:9000`.
 
@@ -60,12 +67,52 @@ example `HERDR_PARROT_LISTEN=127.0.0.1:9000`.
 herdr-parrot serve
 ```
 
-It runs until Ctrl-C and must be running for any client to work. Settings are
-read at startup, so restart it after editing `config.toml`; signed-in clients
-stay signed in. `HERDR_SOCKET_PATH` selects a Herdr socket other than
+It runs until Ctrl-C or SIGTERM, then gives requests in flight 5 seconds to
+finish. It must be running for any client to work. Settings are read at startup, so restart it
+after editing `config.toml`; signed-in clients stay signed in. `HERDR_SOCKET_PATH` selects a Herdr socket other than
 `~/.config/herdr/herdr.sock`.
 
-## 4. Connect the clients
+## 4. Run it at login (macOS)
+
+A LaunchAgent runs `serve` outside any terminal or Herdr session. It starts when
+you log in, and macOS starts it again if it dies. Finish steps 1 and 2 first and
+stop any `serve` you started by hand: only one can run at a time.
+
+```sh
+just service-install
+just service-logs        # should show "listening on http://127.0.0.1:8787"
+```
+
+| Command | Effect |
+|---------|--------|
+| `just service-install` | Installs the LaunchAgent, or updates it, and starts it, even if it was disabled |
+| `just service-start` | Starts it after a stop |
+| `just service-stop` | Stops it until the next login or `service-start` |
+| `just service-restart` | Restarts it; needed after editing `config.toml` |
+| `just service-logs` | Follows the log |
+| `just service-uninstall` | Stops and removes it; the log and configuration stay |
+
+To update Parrot, run `just install` and then `just service-restart`.
+
+The log is `~/Library/Logs/herdr-parrot/herdr-parrot.log`. At 10 MB it is renamed
+to `herdr-parrot.log.1`, the older ones move up to `.4`, and the oldest is
+deleted, so the log never takes more than about 50 MB. Strangers who find the
+public address can still fill it with junk and push older lines out. To slow that
+down, the path, method and host of a request are cut at 200 characters.
+
+The LaunchAgent gets this by running `serve --log-file` with that path. Do not
+run a second `serve` with the same log file.
+
+The LaunchAgent does not see variables set in your shell, such as `RUST_LOG`,
+`HERDR_SOCKET_PATH` or `HERDR_PARROT_*`. Put settings in `config.toml`. For the
+other two, add them under `EnvironmentVariables` in
+`~/Library/LaunchAgents/io.github.e7nd7r.herdr-parrot.plist` and run
+`just service-restart`. `just service-install` writes that file anew.
+
+If `serve` cannot start, for example because `public_url` is not set, macOS tries
+again about every 10 seconds and the log repeats the reason.
+
+## 5. Connect the clients
 
 Both clients need only the URL. When one asks you to sign in, a page names the
 app and where the result goes. Check both, then get a code on the laptop:
@@ -149,10 +196,10 @@ done | sort -k2 -n |
 | "That code is not valid" | It expired, was used, or was mistyped 5 times. Run `herdr-parrot auth code` again. |
 | `429` on the page | One address approved more than 5 times or opened the page more than 30 times in 10 minutes. |
 | The page could not check the app | The laptop is offline, the app's host did not answer, or too many strangers are opening the page. |
-| "another herdr-parrot is running" | `serve` is already running, or must be stopped before `init --force`. |
+| "another herdr-parrot is running" | `serve` is already running, or must be stopped before `init --force`. `just service-stop` stops the LaunchAgent; stopping its process does not, because macOS starts it again. |
 | `405` on `GET` | Expected: Parrot keeps no sessions and offers no event stream. |
 | "Herdr isn't running on the laptop." | Herdr is stopped, or uses another socket. |
 
-Logs go to stderr; `RUST_LOG=debug` shows more. The HTTP and MCP libraries are
-capped at warnings whatever `RUST_LOG` says, because below that they log
-message bodies.
+Logs go to stderr, or to a file with `serve --log-file`, as the LaunchAgent does;
+`RUST_LOG=debug` shows more. The HTTP and MCP libraries are capped at warnings
+whatever `RUST_LOG` says, because below that they log message bodies.

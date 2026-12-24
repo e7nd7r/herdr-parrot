@@ -7,16 +7,19 @@ OAuth, approved by a one-time code from the laptop's terminal.
 
 ## Quick start
 
+The project's commands are [`just`](https://just.systems) recipes (`brew install just`); `just`
+alone lists them.
+
 ```sh
-cargo install --locked --path .
+just install
 herdr-parrot init         # creates ~/.config/herdr-parrot; set public_url in its config.toml
 herdr-parrot serve        # listens on 127.0.0.1:8787
 herdr-parrot auth code    # prints the code that approves a sign-in
 herdr-parrot auth revoke  # signs every client out
 ```
 
-[docs/deploy.md](docs/deploy.md) covers the tunnel, connecting Claude Code and the Claude app, and
-signing clients out.
+[docs/deploy.md](docs/deploy.md) covers the tunnel, running at login on macOS, connecting Claude
+Code and the Claude app, and signing clients out.
 
 ## Tools
 
@@ -27,10 +30,10 @@ signing clients out.
 ## Development
 
 ```sh
-cargo build
-cargo test
-cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings
+just check    # formatting, clippy and tests; run it before pushing
+just fmt      # formats the code
+just lint
+just test
 ```
 
 Tests run against a scripted stand-in for Herdr's socket and never touch a real one. Logs go to

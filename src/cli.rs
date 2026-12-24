@@ -1,5 +1,7 @@
 //! Command line: `serve`, `init` and `auth`.
 
+use std::path::{Path, PathBuf};
+
 use clap::{Parser, Subcommand};
 
 use crate::{
@@ -20,7 +22,12 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Run the server.
-    Serve,
+    Serve {
+        /// Write the log to this file instead of stderr. It is set aside at
+        /// 10 MB, and the last 4 files set aside are kept.
+        #[arg(long, value_name = "PATH")]
+        log_file: Option<PathBuf>,
+    },
     /// Create the configuration folder and its files.
     Init {
         /// Replace existing keys and tokens; every client must sign in again.
@@ -41,6 +48,15 @@ enum Auth {
 }
 
 impl Cli {
+    /// The file the log goes to, if not to stderr.
+    #[must_use]
+    pub fn log_file(&self) -> Option<&Path> {
+        match &self.command {
+            Command::Serve { log_file } => log_file.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Runs the chosen command.
     ///
     /// # Errors
@@ -49,7 +65,7 @@ impl Cli {
     pub async fn run(self) -> anyhow::Result<()> {
         let config = ConfigDir::default_location()?;
         match self.command {
-            Command::Serve => http::serve(config).await?,
+            Command::Serve { .. } => http::serve(config).await?,
             Command::Init { force } => {
                 config.init(force)?;
                 println!("Ready: {}", config.path().display());
