@@ -2,7 +2,7 @@
 title: "DES-004: Workspaces by voice — list, create, rename, switch to and close, start and name agents"
 date: 2026-12-23
 status: draft             # draft -> approved -> implemented (then never edited)
-iteration: 1              # bumped on each re-approval before implementation
+iteration: 2              # bumped on each re-approval before implementation
 author: Esteban Dorador
 tags: [design, herdr-parrot, mcp, workspaces, confirmation, agents]
 priority: high
@@ -11,12 +11,13 @@ prd: PRD-001
 serves: [US-04, US-03]    # US-04 all criteria; US-03 AC-4 and AC-5 only
 feature: EPIC001-F6
 cards: []                 # tracked in docs/tracker.md
-adrs: [ADR-005, ADR-006]
+adrs: [ADR-005, ADR-006, ADR-007]
 related_adrs: [ADR-002]
 related_designs: [DES-001]
 supersedes: []
 changelog:
   - 2026-12-23 (v1): Initial draft
+  - 2026-12-23 (v2): Owner review round 1. Workspace required on every tool that acts inside one; targets resolve by label, then Herdr id, then (panes) agent name, with no picking on collisions and the full list on a miss; one name format for everything, validated by Parrot and normalized by the assistant; uniqueness scopes; `list` returns everything with optional filters; close fingerprint without status; last-pane and replacement-tab previews; argument character rule dropped after the shell-injection spike; deny list refuses prefixes; `agent.start` waits up to 5 s; `create` tab takes a first-pane label; Herdr is the source of truth (ADR-007); spikes recorded in the technical notes
 ---
 
 # DES-004: Workspaces by voice — list, create, rename, switch to and close, start and name agents
@@ -26,10 +27,14 @@ changelog:
 DES-001 gave Parrot an authenticated MCP endpoint with one diagnostic tool.
 This design adds seven tools that let the user organize Herdr by voice:
 `list`, `create`, `rename`, `switch_to`, `close`, `start_agent` and
-`name_agent`. Things are called by their spoken names, never ids. Closing
-anything takes two calls: the first describes exactly what would close and
-hands out a short-lived code, and only a second call carrying that code
-closes. Agents get agreed names, stored as Herdr agent names.
+`name_agent`. Things are called by their names in Herdr: workspace, tab and
+pane labels and agent names. Herdr ids are accepted as a fallback and
+returned when a name is ambiguous or unknown, but never read aloud. Parrot
+stores no names, ids or layout: every call reads Herdr's current state
+(ADR-007). Closing anything takes two calls: the first describes exactly what
+would close and hands out a short-lived code, and only a second call carrying
+that code closes (ADR-005). Agreed agent names are Herdr agent names
+(ADR-006).
 
 ## Goals
 
@@ -41,11 +46,12 @@ closes. Agents get agreed names, stored as Herdr agent names.
 4. Close nothing until the user has heard exactly what will close, including
    working agents, and the assistant comes back with a server-issued code
    (US-04 AC-4). → ADR-005
-5. Mark agents with no agreed name so the assistant proposes one, and store
+5. Show agents with no agreed name so the assistant proposes one, and store
    agreed names in Herdr (US-03 AC-4, AC-5). → ADR-006
 6. Start a configured agent kind in a new pane, refusing arguments that turn
-   off the agent's own permission checks, and answer within the tool deadline.
-7. Keep every result short and spoken, with no ids or paths.
+   off the agent's own permission checks.
+7. Never act on a guess: an ambiguous or unknown target does nothing and
+   returns what exists.
 
 ## Non-Goals
 
@@ -58,20 +64,20 @@ closes. Agents get agreed names, stored as Herdr agent names.
   creation is in scope.
 - Reordering workspaces and tabs, and saved layouts (still deferred in
   PRD-001).
-- A per-tool size cap on results (NFR-03 stays open) and pagination. Lists are
-  short by default; pagination is a possible future feature, added only if
-  result size becomes a real problem.
+- A per-tool size cap on results (NFR-03 stays open) and pagination.
 - Proving that the user said yes. The confirmation flow forces the assistant
   to ask; it cannot hear the answer.
-- Approval of critical actions by push notification (a future idea).
 - Prompting agents and reading their replies (EPIC001-F4, EPIC001-F3).
-- Guessing or searching for project folders.
+- Guessing or searching for project folders, and fuzzy matching of names.
+- Addressing things by position ("tab 2"): positions change as soon as
+  something closes.
 
 ---
 
 ## Problem Analysis
 
-Facts, checked against Herdr 0.7.5 on protocol 17:
+Facts, checked against Herdr 0.7.5 on protocol 17. The spikes are recorded in
+[the technical notes](../research/technical-notes.md#spikes-for-workspaces-by-voice-herdr-075-2026-12-23).
 
 - `session.snapshot` returns the whole tree in one call: workspaces (label,
   number, tab count, pane count, aggregate agent status, active tab), tabs
@@ -79,29 +85,35 @@ Facts, checked against Herdr 0.7.5 on protocol 17:
   agents (name, agent kind, agent status, pane), and the focused ids. Agent
   status is one of `idle`, `working`, `blocked`, `done`, `unknown`.
 - Creating: `workspace.create {cwd?, label?, focus?}`,
-  `tab.create {workspace_id?, cwd?, label?, focus?}`,
+  `tab.create {workspace_id?, cwd?, label?, focus?}` (which also creates the
+  tab's first pane),
   `pane.split {target_pane_id?, workspace_id?, direction: right|down, ratio?, cwd?, focus?}`.
 - Renaming: `workspace.rename {workspace_id, label}`,
   `tab.rename {tab_id, label}`, `pane.rename {pane_id, label}`,
   `agent.rename {target, name}`.
 - Focusing: `workspace.focus`, `tab.focus`, `pane.focus`, `agent.focus {target}`.
-- Closing: `workspace.close`, `tab.close`, `pane.close`.
-- `agent.start {name, kind, pane_id, timeout_ms?, args[]}` needs an existing
-  idle shell pane at its prompt, waits until the agent is ready (default
-  30 s), and passes `args` to the agent after `--`.
-- Herdr has two kinds of name. The **agent name** (`agent.rename`) must match
-  `[a-z][a-z0-9_-]{0,31}`, is unique among live agents, is accepted as the
-  target of every `agent.*` call, and is cleared when the agent exits, is
-  released or is replaced. The **pane label** (`pane.rename`) is free text and
-  survives the agent restarting.
+- Closing: `workspace.close`, `tab.close`, `pane.close`. Closing the last
+  pane of a tab closes the tab; if it was the workspace's last tab, Herdr
+  creates a new tab with one empty pane, so a workspace is never empty.
+- **Labels** (spike): workspace, tab and pane renames work; labels show as a
+  `label` field in the list outputs and in the sidebar, and survive a session
+  stop and restart. Ids do not: they change when things close or are
+  recreated. Pane ids are numbered per workspace (`wF:p4`). Ids contain `:`.
+- **Agent names**: `[a-z][a-z0-9_-]{0,31}`, unique among live agents,
+  accepted as the target of every `agent.*` call, and cleared when the agent
+  exits, is released or is replaced.
+- **`agent.start {name, kind, pane_id, timeout_ms?, args[]}`** needs an
+  existing pane at its interactive shell prompt. Its help says success means
+  the agent was detected in that terminal and is ready for input; it waits up
+  to `timeout_ms` (default 30 s). Arguments after `--` reach the agent as
+  argv with no shell in between (spike: `;`, `$(…)` and quotes arrived
+  literally and ran nothing).
 - DES-001 limits each Herdr call to 3 s and each tool to 10 s by default.
   Tools that change something send it with `ToolHerdr::command`, and an
   unknown outcome is reported as "I sent it, but I don't have a confirmation
   yet."
 - Parrot is stateless JSON over streamable HTTP (ADR-002): it answers each
   request and cannot send the client a request in the middle of a tool call.
-- A voice assistant can be told to ask before acting, but nothing in a single
-  tool call shows that it did.
 - `start_agent` takes arguments as given, so anyone holding a valid token
   could start `claude --dangerously-skip-permissions` remotely.
 
@@ -117,17 +129,34 @@ Herdr session, so it never needs to guard its own pane against being closed.
 > repeats the same resolution and wording.
 
 ### Tool shape: one `manage` tool with an `action` field
-> **DISCARDED**: one schema for very different inputs; the assistant cannot
-> tell from the tool list which fields go with which action, and read-only
-> listing would share a tool with closing.
+> **DISCARDED**: one schema for very different inputs, and read-only listing
+> would share a tool with closing.
 
 ### Tool shape: a few verb tools with a `kind` parameter (CHOSEN)
 Seven tools, one per verb. Each verb's inputs are the same across kinds, and
 `list` stays read-only.
 
+### Names: Parrot keeps its own map of names to ids
+> **DISCARDED**: ids change when things close or are recreated, and any copy
+> drifts when the owner renames things by hand. Herdr's labels survive
+> restarts, so Herdr is the source of truth. → ADR-007
+
+### Targets: names only, ids banned from inputs and outputs
+> **DISCARDED**: with two unlabeled panes, or a hand-made duplicate label, the
+> assistant would have no way to say which one it means. Ids are accepted as
+> a fallback and returned only to disambiguate.
+
+### Targets: fuzzy matching and closest candidates on a miss
+> **DISCARDED** for now: a near match invites acting on the wrong thing. On a
+> miss Parrot returns every entity of that kind and the assistant chooses.
+
+### Names: Parrot normalizes spoken names ("Front End" → `front-end`)
+> **DISCARDED**: the user would hear a name they never agreed to. The
+> assistant proposes the normalized form and uses it after the user agrees;
+> Parrot only validates.
+
 ### Confirmation: a `confirm: true` flag on `close`
-> **DISCARDED**: the assistant can send it on the first call, so nothing
-> forces it to ask. → ADR-005
+> **DISCARDED**: the assistant can send it on the first call. → ADR-005
 
 ### Confirmation: MCP elicitation
 > **DISCARDED**: rmcp 3.13 supports it, but Parrot is stateless (ADR-002) and
@@ -139,66 +168,55 @@ The first call returns a preview and a code bound to the target and to what
 was shown; only a second call with that code acts, after re-checking the
 target. Generic, so later dangerous actions reuse it. → ADR-005
 
-### Agreed names in pane labels
-> **DISCARDED**: free text with no uniqueness, and `agent.*` calls cannot
-> target a pane label. Pane labels also belong to the user's own pane names
-> (US-04 rename). → ADR-006
-
-### Agreed names in both the agent name and the pane label
-> **DISCARDED**: two copies that drift (the agent name is cleared on restart,
-> the label is not), and renaming an agent would overwrite the user's pane
-> name. → ADR-006
-
-### Agreed names as Herdr agent names (CHOSEN)
-`agent.rename`; unique, validated, and accepted by every `agent.*` call.
-After a restart the name is gone and the assistant proposes again. → ADR-006
+### Agreed names in pane labels, or in both labels and agent names
+> **DISCARDED**: pane labels are the panes' own names, have no `agent.*`
+> targeting and survive restarts while agent names do not, so two copies
+> drift. → ADR-006
 
 ### Confirmation codes for naming too
-> **DISCARDED** by the owner: naming is reversible and harmless; the server
-> instructions carry the rule (DES-001 already ships it).
+> **DISCARDED** by the owner: naming is reversible; the server instructions
+> carry the rule.
 
-### Workspace folder: guess or search for project folders
-> **DISCARDED**: wrong guesses are silent, and a search walks the disk. The
-> user names the folder; Parrot only expands `~` and checks it exists.
-
-### `start_agent`: wait until the agent is ready
-> **DISCARDED**: Herdr waits up to 30 s by default, far past the 3 s per-call
-> limit and the 10 s tool deadline. Parrot returns quickly and the assistant
-> checks back with `list`.
+### `start_agent`: refuse arguments with shell metacharacters
+> **DISCARDED** after the spike: Herdr passes arguments as argv with no
+> shell, so there is nothing to inject into. The deny list stays.
 
 ### `start_agent`: typed fields per provider (`model`, `effort`, …)
-> **DISCARDED**: a schema per CLI that goes stale with each release. Arguments
-> pass through as given, with a configurable deny-list for flags that disable
-> the agent's own permission checks.
+> **DISCARDED**: a schema per CLI that goes stale. Arguments pass through as
+> given, with a configurable deny list.
 
 ---
 
 ## Chosen Approach
 
 ```
-tool call (spoken names)
+tool call (names, or a Herdr id to disambiguate)
    │
    ▼
-session.snapshot ──► resolve target(s) ──► not found / ambiguous: closest candidates, nothing done
+session.snapshot (fresh, every call) ──► resolve: label → id → agent name (panes)
+   │                                       none: every entity of that kind, nothing done
+   │                                       several: each candidate with its id, nothing done
    │
-   ├─ list, switch_to, rename, create, name_agent: one command, spoken result
+   ├─ list: everything, or one workspace or tab
+   ├─ create, rename, switch_to, name_agent: validate, one or two commands, result
    │
    ├─ close, no code:   describe what would close ─► Confirmations::issue ─► preview + code
-   ├─ close, with code: Confirmations::redeem ─► snapshot again ─► same target, same fingerprint?
+   ├─ close, with code: Confirmations::redeem ─► fresh snapshot ─► same panes and agents, same names?
    │                       yes ─► close command      no ─► refuse, nothing closed, start over
    │
-   └─ start_agent: checks (kind, name, args) ─► pane.split ─► wait for shell ─► agent.start (short)
-                     ready ─► "started"      not ready yet ─► "started, but it isn't ready yet"
+   └─ start_agent: checks (kind, name, args) ─► pane.split ─► shell ready ─► agent.start (≤ 5 s)
+                     ready ─► "started"   not ready ─► "the pane is there, the agent isn't ready"
 ```
 
-Every tool takes one snapshot first and resolves spoken names against it, so
-results reflect one moment. Pending confirmations live in memory in the
-running `serve` process and are lost on restart, which only means starting
-the close over.
+Parrot holds no names, ids or layout between calls (ADR-007). The only state
+it keeps is pending confirmation codes, which live in memory in the running
+`serve` process and are lost on restart; that only means starting the close
+over.
 
 Trade-offs accepted: a close takes two round trips through the assistant; a
 target can change in the moment between the re-check and the close command;
-agreed names do not survive an agent restart.
+agreed agent names do not survive an agent restart; names follow Herdr's
+strict agent-name format everywhere.
 
 ---
 
@@ -207,35 +225,39 @@ agreed names do not survive an agent restart.
 ### `mcp` (changed)
 Registers the seven tools on `Parrot`, each running through
 `ToolRunner::run`, and appends F6's rules to the server instructions. Holds an
-`Arc<Confirmations>` created once by `serve`, shared by every request (the
+`Arc<Confirmations>` created once by `serve` and shared by every request (the
 stateless transport builds a handler per request, so the map cannot live in
 the handler itself), and the two `start_agent` settings.
 
+### `ToolHerdr` (changed)
+Gains `command_with_timeout(method, params, limit)`: a `command` whose Herdr
+call gets its own per-call limit instead of the default 3 s, for
+`agent.start`, which waits up to 5 s by design.
+
 ### `workspace` (new, under `mcp`)
 The seven tool bodies, one file each. Knows Herdr's method names and the
-spoken wording of results.
+wording of results.
 
 ### `snapshot` (new, under `herdr`)
 Typed `session.snapshot` result. Unknown fields are ignored, so a newer Herdr
 that adds fields does not break it.
 
 ### `resolve` (new, under `mcp`)
-Pure functions over a `Snapshot`: match a spoken name to a workspace, tab,
-pane or agent, or return the closest candidates. Knows nothing about MCP.
+Pure functions over a `Snapshot`: resolve a target of one kind to exactly one
+entity, or describe the miss or the collision. Knows nothing about MCP.
 
 ### `confirm` (new, top level)
 Generic two-step confirmation: issue a code bound to an action, a target and
-a fingerprint; redeem it once. Knows nothing about Herdr or closing, so later
-dangerous actions reuse it. → ADR-005
+a fingerprint; redeem it once. Knows nothing about Herdr or closing. → ADR-005
 
 ### `names` (new, top level)
-Normalizes a spoken agent name to Herdr's rule and says why one is invalid.
+Validates a name against the one format all names share.
 
 ### `config` (changed)
 Two settings: `start_agent_kinds` and `start_agent_denied_args`.
 
 ### `speech` (changed)
-New fixed sentences for refusals and outcomes (Contracts → Spoken results).
+New sentences for refusals and outcomes (Contracts → Results).
 
 ---
 
@@ -244,72 +266,124 @@ New fixed sentences for refusals and outcomes (Contracts → Spoken results).
 ### Tools
 
 Inputs are JSON objects with schemas from `schemars`: strings, except `ratio`
-(a number) and `args` (a list of strings). Names and targets are spoken names. No tool returns an id or a path.
+(a number) and `args` (a list of strings).
 
 | Tool | Inputs | Changes Herdr | Returns |
 |------|--------|---------------|---------|
-| `list` | `workspace?` | no | Without `workspace`: one line per workspace with its name and agent counts. With it: that workspace's tabs, panes, agents and agreed names, unnamed agents marked |
-| `create` | `kind` (`workspace`\|`tab`\|`pane`), `name`, `path?`, `in?`, `workspace?`, `direction?` (`right`\|`down`), `ratio?` | yes | "Created tab tests in pergamini." |
-| `rename` | `kind` (`workspace`\|`tab`\|`pane`), `target`, `new_name`, `workspace?` | yes | "Renamed tab tests to checks." |
-| `switch_to` | `kind` (`workspace`\|`tab`\|`pane`\|`agent`), `target`, `workspace?` | yes | "Pergamini is in front." |
-| `close` | `kind` (`workspace`\|`tab`\|`pane`), `target`, `workspace?`, `confirmation?` | only with a valid code | First call: preview plus code. Second call: "Closed tab tests." |
-| `start_agent` | `agent_kind`, `name`, `in`, `workspace?`, `path?`, `direction?`, `ratio?`, `args?` (list) | yes | "Started backend in pergamini." or "I started backend, but it isn't ready yet." |
-| `name_agent` | `agent`, `name`, `workspace?` | yes | "Named it front-end." |
+| `list` | `workspace?`, `tab?` | no | Every workspace, tab, pane and agent with its label or name, id and agent status; narrowed to one workspace, or one tab of it (`tab` needs `workspace`) |
+| `create` | `kind` (`workspace`\|`tab`\|`pane`), `name`; workspace: `path`; tab: `workspace`, `path?`, `pane_name?`; pane: `workspace`, `in`, `path?`, `direction?` (`right`\|`down`), `ratio?` | yes | "Created tab tests in pergamini." |
+| `rename` | `kind` (`workspace`\|`tab`\|`pane`), `target`, `new_name`, `workspace` (unless kind is workspace) | yes | "Renamed tab tests to checks." |
+| `switch_to` | `kind` (`workspace`\|`tab`\|`pane`\|`agent`), `target`, `workspace` (unless kind is workspace) | yes | "Pergamini is in front." |
+| `close` | `kind` (`workspace`\|`tab`\|`pane`), `target`, `workspace` (unless kind is workspace), `confirmation?` | only with a valid code | First call: preview plus code. Second call: "Closed tab tests in pergamini." |
+| `start_agent` | `agent_kind`, `name`, `workspace`, `in`, `path?`, `direction?`, `ratio?`, `args?` | yes | "Started backend in pergamini." or that the pane is there but the agent isn't ready |
+| `name_agent` | `workspace`, `pane`, `name` | yes | "Named the agent in pane runner front-end." |
 
-`list` is annotated `read_only_hint = true`; `close` is annotated
-`destructive_hint = true`.
+`list` is annotated `read_only_hint = true`; `close` `destructive_hint = true`.
+
+`workspace` is required on every tool that acts inside a workspace. There is
+no fallback to the focused workspace: a voice user cannot see which one that
+is. The assistant fills it in from the conversation and asks when it isn't
+clear. `list` is the only exception: its filters are optional.
+
+### Name format
+
+Workspace, tab and pane labels and agent names all follow Herdr's agent-name
+rule:
+
+```rust
+/// Lowercase letters, digits, `-` and `_`, starting with a letter, at most 32 characters.
+pub const NAME: &str = "^[a-z][a-z0-9_-]{0,31}$";
+
+pub fn validate(name: &str) -> Result<(), NameError>;
+
+pub enum NameError { Empty, BadStart, BadCharacter, TooLong }
+```
+
+Parrot validates and never rewrites a name. A name that does not match is
+refused with one reason for all cases: "Names use lowercase letters, digits,
+hyphens and underscores, start with a letter, and have at most 32
+characters, like pergamini-logs." When the user says a name with spaces or
+capitals ("pergamini logs"), the assistant proposes the normalized form
+(`pergamini-logs`) and uses it after the user agrees (Server instructions).
+
+Because names cannot contain `:` and Herdr ids always do, a target is never
+both a name and an id.
+
+### Uniqueness
+
+| Entity | A name is unique among | Enforced by |
+|--------|------------------------|-------------|
+| Workspace label | all workspaces | Parrot, on create and rename |
+| Tab label | the tabs of its workspace | Parrot, on create and rename |
+| Pane label | the panes of its **workspace** (pane ids are numbered per workspace) | Parrot, on create and rename |
+| Agent name | all live agents | Herdr (`agent.rename`, `agent.start`), and Parrot checks first |
+
+Creating or renaming to a name already taken in its scope is refused: "There's
+already a pane called runner in pergamini." Siblings are entities of the same
+kind in the same scope, so a tab and a pane may share a name. Duplicates made
+by hand in Herdr are not repaired; they surface as collisions.
 
 ### Target resolution
 
-Shared by every tool. Input: `kind`, the spoken `target`, an optional
-`workspace` scope, and the snapshot.
+Shared by every tool. Input: the `kind`, one target string, the workspace
+(when the kind lives inside one) and a fresh snapshot taken by this call. No
+id is cached between calls.
 
-1. **Normalize** both sides: trim, lowercase, collapse runs of whitespace to
-   one space. For agent names, also turn spaces into hyphens (as in `names`).
-2. **Candidates by kind**:
-   - workspace: workspace labels; a target that is only digits also matches
-     the workspace number;
-   - tab: tab labels, and tab numbers for an all-digit target, within the
-     `workspace` scope if given, else across all workspaces;
-   - pane: pane labels, and the agreed name of the agent running in the pane,
-     within the scope;
-   - agent: agreed agent names, and the label of the agent's pane, within the
-     scope;
-   - `in` (for `create` pane and `start_agent`): tabs and panes, as above.
-3. **Exact match** after normalization: one → resolved. Several (for example
-   two workspaces each with a tab "tests") → ambiguous.
-4. **No exact match** → not found, with up to three closest candidates of
-   that kind: first names that start with the target, then names that contain
-   it, then names within edit distance 2; ties in snapshot order.
-5. **Answer** when not resolved, with nothing done:
-   - not found: "I couldn't find a tab called tets. The closest are tests and
-     test db." With no close candidates: "There's no tab called tets in
-     pergamini. Its tabs are notes and tests." (up to five names);
-   - ambiguous: "There are two tabs called tests: in pergamini and in parrot.
-     Which one?"
-   Candidates are spoken with the workspace (and tab, for panes) that tells
-   them apart. Unnamed panes are spoken as "the claude pane" or "an unnamed
-   shell pane", never by id.
+1. The workspace input itself resolves first, as a target of kind workspace.
+2. Candidates are only entities of the requested kind, within the workspace.
+   A tab and a pane with the same label never collide.
+3. Steps, all evaluated, each matching exactly (case-sensitive, since names
+   are lowercase by format):
+   1. the entity's label (agent kind: its agent name);
+   2. the entity's Herdr id (agent kind: the id of its pane);
+   3. panes only: the agent name of the agent running in the pane, when one
+      runs there.
+4. Exactly one entity across all steps → resolved. The same entity matched by
+   two steps counts once.
+5. **Collision**: more than one entity, from one step or from different steps
+   (one pane's label equals another pane's agent name). Parrot picks none and
+   answers with each candidate's label, Herdr id, parent tab and workspace,
+   and agent:
+   > Two panes in pergamini match runner: runner (id w1:p2, tab editor, agent
+   > backend, working) and a pane whose agent is runner (id w1:p5, tab tests,
+   > idle). Call again with the id of the one meant.
+6. **Miss**: no entity. Parrot answers with every entity of that kind in the
+   scope, with labels and ids:
+   > There's no tab called tets in pergamini. Its tabs: editor (id w1:t1),
+   > tests (id w1:t2), and an unlabeled tab (id w1:t3).
+7. Nothing is changed on a collision or a miss. The assistant retries with
+   the exact id, asking the user first when the conversation does not make
+   the choice clear. Ids are never read aloud (Server instructions).
+
+An id given for a workspace that does not contain it is a miss.
+
+**Unlabeled tabs and panes** are addressed by their Herdr id from `list` or a
+miss answer, a pane also by the name of the agent running in it, or the
+assistant proposes a label and renames it first.
 
 ### `list`
 
-Without `workspace`, one line per workspace, in workspace order:
+Returns everything in the scope, in Herdr's order, one line per entity,
+indented by containment. Parrot does no counting or summarizing; the
+assistant summarizes when it speaks.
 
-> 3 workspaces. Pergamini: 2 agents working, 1 idle. Parrot: 1 idle. Notes:
-> no agents.
+```
+workspace pergamini (id w1)
+  tab editor (id w1:t1)
+    pane api (id w1:p1): claude agent backend, working
+    unlabeled pane (id w1:p2): no agent
+  tab tests (id w1:t2)
+    pane runner (id w1:p3): claude agent with no agreed name, idle
+workspace notes (id w2)
+  unlabeled tab (id w2:t1)
+    unlabeled pane (id w2:p1): no agent
+```
 
-Counts are `working` and `idle`; `blocked`, `done` and `unknown` are named
-only when present, with Herdr's word ("1 blocked").
-
-With `workspace`, that workspace only:
-
-> Pergamini, 2 tabs. Tab 1, editor: pane api with claude agent backend,
-> working; pane shell, no agent. Tab 2, tests: pane runner with a claude agent
-> with no agreed name, idle.
-
-An agent whose Herdr name is empty is spoken as "with no agreed name", which
-is the marker the server instructions tell the assistant to act on (US-03
-AC-4). Folders are never spoken.
+- `workspace` narrows to one workspace, and `tab` to one tab of it; both
+  resolve as targets (a miss or collision answers as above).
+- An agent with no Herdr name is shown as "with no agreed name", which the
+  server instructions tell the assistant to act on (US-03 AC-4).
+- Folders are never shown. Ids are shown for the assistant, never read aloud.
 
 ### `create`
 
@@ -317,26 +391,29 @@ AC-4). Folders are never spoken.
   expands a leading `~` to the home folder; the result must be an existing
   directory. Otherwise nothing is created: "I need the folder for the new
   workspace." or "There's no folder called pergamini under repos." (spoken by
-  its last two components, never in full). Calls
-  `workspace.create {cwd, label: name, focus: false}`.
-- **tab**: in the `workspace` scope (or the focused workspace when none is
-  given), `tab.create {workspace_id, cwd?, label: name, focus: false}`.
-- **pane**: `in` names a pane, or a tab (whose last pane in snapshot order is
-  split). `pane.split {target_pane_id, direction, ratio?, cwd?, focus: false}`,
-  then `pane.rename {pane_id, label: name}` if `pane.split` takes no label.
-  `direction` defaults to `right`. `ratio`, if given, must be strictly between
-  0 and 1, else nothing is created.
-- Tabs and panes inherit the workspace's folder; `path` overrides it for that
-  one tab or pane, with the same `~` expansion and existence check. How the
-  workspace's folder is found is an Open Question.
-- Names: trimmed, must not be empty. Labels are free text otherwise.
+  its last two components). Then `workspace.create {cwd, label: name,
+  focus: false}`.
+- **tab**: `tab.create {workspace_id, cwd?, label: name, focus: false}`, then
+  `pane.rename` of the tab's first pane to `pane_name`, or to the tab's own
+  label when `pane_name` is not given (a tab and a pane may share a name).
+- **pane**: `in` resolves to a pane, or failing that to a tab, in the
+  workspace (a tab is tried only if no pane matches); a tab means its last
+  pane in snapshot order. `pane.split {target_pane_id, direction, ratio?,
+  cwd?, focus: false}`, then `pane.rename` to `name`. `direction` defaults to
+  `right`. `ratio`, if given, must be strictly between 0 and 1.
+- **Folder**: tabs and panes start in the workspace's folder (`cwd` left out,
+  so Herdr uses it); `path` overrides it for that one tab or pane, with the
+  same `~` expansion and existence check.
+- Every name is validated (Name format) and checked for uniqueness before
+  anything is sent.
+- New items are created with `focus: false`, so the assistant never steals
+  focus from the owner working in the same session; `switch_to` brings them
+  forward.
 
 ### `rename`
 
-Resolves `target`, then `workspace.rename`, `tab.rename` or `pane.rename`
-with `new_name` as the label. A new name that would make two siblings share a
-label (two tabs in one workspace, two workspaces) is refused: "There's
-already a tab called checks in pergamini." Agents are renamed with
+Resolves `target`, validates `new_name`, checks uniqueness in scope, then
+`workspace.rename`, `tab.rename` or `pane.rename`. Agents are named with
 `name_agent`, never here.
 
 ### `switch_to`
@@ -356,7 +433,7 @@ pub struct Fingerprint(BTreeSet<String>);
 
 pub struct Pending<T> {
     pub action: &'static str,   // e.g. "close"
-    pub target: T,              // the resolved target, with Herdr ids (never spoken)
+    pub target: T,              // the resolved target, with its Herdr id
     pub fingerprint: Fingerprint,
     pub expires: Instant,
 }
@@ -377,13 +454,13 @@ pub enum ConfirmError {
 }
 ```
 
-- A **code** is 8 lowercase letters and digits from `getrandom`. It is bound
-  to one action and one target; it is not a secret beyond that, because anyone
-  who can call `close` can get a code.
+- A **code** is 8 lowercase letters and digits from `getrandom`, bound to one
+  action and one target. It is not a secret beyond that: anyone who can call
+  `close` can get a code.
 - Expired entries are dropped on every `issue` and `redeem`. At most 32 codes
   are pending; issuing one more drops the oldest.
-- The generic type parameter lets each action store its own target type; the
-  implementation may erase it (for example `Box<dyn Any + Send>`).
+- The implementation may erase the target type (for example
+  `Box<dyn Any + Send>`).
 
 ### `close`
 
@@ -391,20 +468,23 @@ pub enum ConfirmError {
 that would close, and issue a code. Nothing is closed.
 
 - workspace: all its tabs, panes and agents;
-- tab: all its panes and agents;
-- pane: the pane and its agent.
+- tab: all its panes and agents; if it is the workspace's last tab, the
+  preview says Herdr will open a new empty tab in its place;
+- pane: the pane and its agent; if it is its tab's last pane, the preview
+  says the tab closes too, and, if that is the workspace's last tab, that
+  Herdr will open a new empty tab.
 
-The fingerprint holds one entry per pane that would close, with the target's
-kind and Herdr id, and each agent's name, kind and status:
-`"<pane id>|<agent kind or ->|<agent name or ->|<status or ->"`.
+Every agent is named with its status; a working one is said as "still
+working".
 
-> Closing tab tests in pergamini closes 2 panes and 2 agents: backend, still
-> working, and a claude agent with no agreed name, idle. Ask the user to
-> confirm. Confirmation code: k7m2p9qa. Never read the code aloud.
+> Closing pane runner in pergamini also closes tab tests, its last pane. It
+> closes 1 agent: backend, still working. Confirmation code: k7m2p9qa.
 
-Every agent is named with its status, and a working one is said as "still
-working". If closing the last pane also closes its tab, the preview says so
-(Open Question).
+The **fingerprint** records which panes and agents would close and their
+names, one entry per pane:
+`"<pane id>|<pane label or ->|<agent kind or ->|<agent name or ->"`. Agent
+status is not in it: the preview already says what is working, and a status
+flip changes nothing about the decision.
 
 **Second call** (with `confirmation`), in order:
 
@@ -412,104 +492,91 @@ working". If closing the last pane also closes its tab, the preview says so
    confirmation isn't valid or was already used, so nothing was closed. Ask me
    again to hear what would close." Expired: "That confirmation expired, so
    nothing was closed. …"
-2. The call's `kind` and resolved `target` must be the code's. Otherwise:
+2. The call's `kind` and resolved target must be the code's. Otherwise:
    "That confirmation was for something else, so nothing was closed." The code
    is spent either way.
-3. Take a new snapshot, find the target by its Herdr id, and rebuild the
-   fingerprint. Gone: "It's already closed." Different (a pane or agent added
-   or removed, or an agent changed between working and idle): "That changed
-   since I described it, so I closed nothing. Ask again to hear what would
-   close now."
+3. Take a fresh snapshot, find the target by its Herdr id, and rebuild the
+   fingerprint. Gone: "It's already closed." Different (a pane or agent
+   appeared, disappeared or was renamed): "That changed since I described it,
+   so I closed nothing. Ask again to hear what would close now."
 4. `workspace.close`, `tab.close` or `pane.close` with `command`: "Closed tab
    tests in pergamini."
 
-Every close, of any kind, goes through these two steps.
-
-### Agent names
-
-```rust
-/// Herdr's rule for agent names.
-pub const AGENT_NAME: &str = "[a-z][a-z0-9_-]{0,31}";
-
-/// "Front End" -> "front-end". Lowercase, trim, runs of whitespace to one hyphen.
-pub fn normalize(spoken: &str) -> String;
-
-pub enum NameError {
-    Empty,
-    BadStart,       // does not start with a letter
-    BadCharacter,   // other than a-z, 0-9, _ and -
-    TooLong,        // over 32 characters
-}
-```
-
-Each `NameError` has a spoken reason, for example: "Names must start with a
-letter and use only letters, numbers and hyphens, up to 32 characters."
+Every close, of any kind, goes through these two steps. An agent is closed by
+closing its pane.
 
 ### `name_agent`
 
-1. Resolve `agent` (Target resolution, kind agent).
-2. Normalize `name`; refuse an invalid one with its reason.
+1. Resolve `pane` in `workspace` (label, id, agent name). No agent runs in it:
+   "There's no agent in pane runner."
+2. Validate `name` (Name format).
 3. Refuse a name another live agent already has: "Another agent is already
-   called front-end." A `Remote` refusal from `agent.rename` that Herdr gives
-   for the same reason is spoken the same way.
-4. `agent.rename {target, name}` with `command`: "Named it front-end."
+   called front-end." A `Remote` refusal from `agent.rename` for the same
+   reason is said the same way.
+4. `agent.rename {target: <pane id>, name}` with `command`: "Named the agent
+   in pane runner front-end."
 
 No confirmation code: the server instructions require the assistant to ask
 first (ADR-006).
 
 ### `start_agent`
 
-Checks, before anything is sent, each refused with a spoken reason and
-nothing created:
+Checks, before anything is sent, each refused with a reason and nothing
+created:
 
 1. `agent_kind` is in `start_agent_kinds`: "I can only start claude agents."
-2. `name` normalizes to a valid agent name, free among live agents.
-3. Every argument passes the denied-argument rule and the argument character
-   rule (both below).
+2. `name` is valid (Name format) and free among live agents.
+3. No argument is denied (Denied-argument rule).
 4. `path`, if given, is an existing directory (as in `create`).
-5. `in` resolves to a tab or a pane (as in `create` pane).
+5. `workspace` and `in` resolve (as in `create` pane).
 
-Then, within the default 10 s tool deadline:
+Then:
 
-1. `pane.split` next to the resolved pane (or the tab's last pane), with
-   `direction` (default `right`), `ratio?`, `cwd?` and `focus: false`.
-2. Wait for the new pane's shell: poll `pane.process_info` every 100 ms, up to
-   1.5 s, until it reports a shell PID and no other foreground process.
-3. `agent.start {name, kind, pane_id, timeout_ms: 2000, args}` with
-   `command`. The 2 s Herdr timeout stays under the 3 s per-call limit.
+1. `pane.split` next to the resolved pane (a tab means its last pane), with
+   `direction` (default `right`), `ratio?`, `cwd?` and `focus: false`. The new
+   pane is not labeled; it is addressed by its agent's name.
+2. Wait for the new pane's shell prompt: poll `pane.process_info` every
+   100 ms, up to 1 s, until it reports a shell PID and no other foreground
+   process.
+3. `agent.start {name, kind, pane_id, timeout_ms: 5000, args}` with
+   `command_with_timeout` and a per-call limit of 6 s. Herdr answers success
+   only once the agent is detected and ready for input.
 4. Answers:
-   - ready: "Started backend in pergamini.";
-   - Herdr reports the agent is not ready within `timeout_ms`, or the shell
-     was not ready in step 2 and `agent.start` was still sent: "I started
-     backend, but it isn't ready yet." (not marked as an error);
-   - transport timeout or unreadable reply after sending: DES-001's "I sent
-     it, but I don't have a confirmation yet.";
-   - `agent.start` refused after the pane was created: "I made the pane, but
-     couldn't start the agent." The pane stays: removing it would be a close,
-     which needs the user's confirmation.
+   - success: "Started backend in pergamini.";
+   - Herdr reports the agent not ready within 5 s, or refuses after the pane
+     was made: "I made the pane in tab editor, but backend didn't start or
+     isn't ready yet." (not marked as an error). The pane stays: removing it
+     would be a close, which needs the user's confirmation. The assistant
+     checks back with `list`;
+   - unknown outcome after sending (transport timeout, unreadable reply, tool
+     deadline): DES-001's "I sent it, but I don't have a confirmation yet."
 
-The assistant checks back with `list`.
+The whole tool stays within the default 10 s deadline in the usual case
+(snapshot, split, at most 1 s of polling, at most 6 s for `agent.start`). If
+the earlier calls are slow and the deadline hits after `agent.start` went
+out, the runner already answers "sent, no confirmation yet".
+
+T4 verifies on an isolated Herdr session what `agent.start` returns when the
+agent is not ready in time. Its help says success means ready; if instead it
+returned at once, T4 switches to polling `agent.get` by name every 200 ms, up
+to 5 s, until Herdr reports the agent, with the same answers.
 
 **Denied-argument rule.** Each entry of `start_agent_denied_args` is either a
-flag (`--yolo`) or a flag and value separated by one space
+flag (`--yolo`) or a flag and a value separated by one space
 (`--permission-mode bypassPermissions`). For matching only, each argument is
-also split on whitespace, so a flag and value given as one element are caught.
-Matching is exact and case-sensitive. An argument list is refused when, for
-some entry:
+also split on whitespace. For an argument, its flag part is the text before
+the first `=`, or all of it. Matching is case-sensitive. An argument list is
+refused when, for some entry with flag `F`:
 
-- flag-only entry `F`: an argument equals `F`, or starts with `F=`;
-- flag-and-value entry `F V`: an argument equals `F=V`, or an argument equals
-  `F` and the next one equals `V`.
+- the flag part is `F`, or a prefix of `F` longer than `--` (so
+  `--dangerously-skip` is refused, as some CLIs accept unambiguous prefixes;
+  the bare `--` never matches);
+- for a flag-and-value entry `F V`, additionally the value is `V`: given as
+  `flag=V`, or as the next argument.
 
 Refusal: "I won't pass --yolo: it turns off the agent's own permission
-checks." Abbreviated long options are an Open Question.
-
-**Argument character rule** (safe default until the shell-injection spike
-settles it, Open Questions): every argument must match
-`[A-Za-z0-9._,:/=@+-]+`. Anything else (spaces inside an argument, quotes,
-`;`, `|`, `&`, `$`, backticks, parentheses, redirections, globs, `~`,
-newlines) is refused: "I can't pass that argument: it has characters I don't
-allow yet."
+checks." Arguments are otherwise passed as given: Herdr hands them to the
+agent as argv, with no shell.
 
 ### Settings (added to DES-001's `Settings`)
 
@@ -518,8 +585,9 @@ allow yet."
 start_agent_kinds = ["claude"]
 
 # Arguments start_agent refuses: flags that turn off an agent's own permission
-# checks. An entry is a flag, or a flag and its value separated by one space;
-# "--flag=value" and the flag followed by its value are both refused.
+# checks. An entry is a flag, or a flag and its value separated by one space.
+# The flag, any prefix of it, "--flag=value" and the flag followed by its
+# value are all refused.
 start_agent_denied_args = [
   "--dangerously-skip-permissions",
   "--permission-mode bypassPermissions",
@@ -538,38 +606,51 @@ pub struct Settings {
 
 Both are plain settings in `config.toml` (layered as in DES-001); `init`
 writes the defaults. `serve` refuses to start if an entry of either list is
-empty, or a denied entry has more than one space or does not start with `-`.
+empty, or a denied entry has more than one space or does not start with `--`.
 An empty `start_agent_kinds` is allowed and refuses every start.
 
-### Spoken results
+### Results
 
-Added to `speech`, all plain sentences, not marked `isError` unless noted:
+Plain text. Ids appear only in `list`, miss and collision answers, for the
+assistant. Added to `speech`, not marked `isError` unless noted:
 
-| Case | Sentence |
-|------|----------|
-| not found, ambiguous | as in Target resolution (`isError`) |
+| Case | Text |
+|------|------|
+| miss, collision | as in Target resolution (`isError`) |
 | missing or bad folder | "I need the folder for the new workspace." / "There's no folder called {last two components}." (`isError`) |
+| invalid name | as in Name format (`isError`) |
+| name taken in scope | "There's already a {kind} called {name} in {scope}." (`isError`) |
 | bad ratio | "The ratio must be between 0 and 1, like 0.5." (`isError`) |
 | close preview | as in `close`, first call |
-| confirmation refused | as in `close`, second call (`isError`) |
-| invalid or taken agent name | as in Agent names, `name_agent` (`isError`) |
-| kind not allowed, denied or disallowed argument | as in `start_agent` (`isError`) |
-| started, not ready yet | "I started {name}, but it isn't ready yet." |
+| confirmation refused or target changed | as in `close`, second call (`isError`) |
+| kind not allowed, denied argument | as in `start_agent` (`isError`) |
+| pane made, agent not started or not ready | as in `start_agent` |
 
 ### Server instructions (appended to DES-001's)
 
-Appended after DES-001's text, which already carries the naming rule:
+Appended after DES-001's text, which already carries the rule on agreeing
+agent names:
 
-> Workspaces, tabs and panes are called by their names in Herdr. Call list
-> first for one line per workspace, and ask for one workspace's details only
-> when you need them. When a tool answers with the closest names, ask the user
-> which one they meant.
-> Closing anything takes two steps. The first close call closes nothing: read
-> its description aloud, including every agent still working, and ask the
-> user to confirm. Only after a clear yes, call close again with the
-> confirmation code it gave you. If the user says no, or does not answer, do
-> nothing. Never read a code aloud, never reuse one, and never send a code the
-> user did not confirm; if a code is refused, start over with a new first call.
+> Workspaces, tabs, panes and agents are called by their names in Herdr.
+> Names use only lowercase letters, digits, hyphens and underscores, start
+> with a letter and have at most 32 characters. When the user says a name
+> with spaces or capitals, such as "pergamini logs", propose the normalized
+> form, pergamini-logs, and use it only after the user agrees.
+> Every tool that acts inside a workspace needs the workspace: take it from
+> the conversation, and ask when it isn't clear. Never guess.
+> Use list to see what exists. It returns everything, so summarize it
+> briefly; narrow it to one workspace or tab when that is enough.
+> Results may include Herdr ids such as w1:p4. Never read them aloud. When a
+> name matches nothing or several things, the tool lists the candidates with
+> their ids: ask the user which one they meant unless the conversation makes
+> it clear, then call again with that id.
+> Closing anything takes two steps. The first close call closes nothing:
+> read its description aloud, including every agent still working and any
+> tab that closes or is replaced, and ask the user to confirm. Only after a
+> clear yes, call close again with the confirmation code it gave you. If the
+> user says no, or does not answer, do nothing. Never read a code aloud, never
+> reuse one, and never send a code the user did not confirm; if a code is
+> refused, start over with a new first call.
 > When list shows an agent with no agreed name, or before starting an agent,
 > propose a name and ask; call name_agent or start_agent only after the user
 > agrees or gives another. An agent that restarts loses its name: propose one
@@ -580,8 +661,7 @@ Appended after DES-001's text, which already carries the naming rule:
 ## Dependencies
 
 None added. Codes use `getrandom` 0.4.4 (already a dependency); schemas use
-`schemars` 1.2.3; the edit distance for candidates is a small function in
-`resolve`.
+`schemars` 1.2.3; the name format is checked by hand, without a regex crate.
 
 ---
 
@@ -592,20 +672,32 @@ A close, as the assistant sees it:
 ```
 → close {kind: "tab", target: "tests", workspace: "pergamini"}
 ← Closing tab tests in pergamini closes 2 panes and 2 agents: backend, still
-  working, and a claude agent with no agreed name, idle. Ask the user to
-  confirm. Confirmation code: k7m2p9qa. Never read the code aloud.
+  working, and a claude agent with no agreed name, idle. Confirmation code:
+  k7m2p9qa.
    (assistant reads the preview aloud; user: "yes")
 → close {kind: "tab", target: "tests", workspace: "pergamini", confirmation: "k7m2p9qa"}
 ← Closed tab tests in pergamini.
 ```
 
+A collision, then a retry by id:
+
+```
+→ switch_to {kind: "pane", target: "runner", workspace: "pergamini"}
+← Two panes in pergamini match runner: runner (id w1:p2, tab editor, agent
+  backend, working) and a pane whose agent is runner (id w1:p5, tab tests,
+  idle). Call again with the id of the one meant.
+   (assistant: "The runner pane in editor, or the runner agent in tests?" user: "the agent")
+→ switch_to {kind: "pane", target: "w1:p5", workspace: "pergamini"}
+← The runner agent's pane in tab tests is in front.
+```
+
 Starting an agent:
 
 ```
-→ start_agent {agent_kind: "claude", name: "Front End", in: "editor",
-               workspace: "pergamini", direction: "down", ratio: 0.3,
+→ start_agent {agent_kind: "claude", name: "front-end", workspace: "pergamini",
+               in: "editor", direction: "down", ratio: 0.3,
                args: ["--model", "opus"]}
-← I started front-end, but it isn't ready yet.
+← Started front-end in pergamini.
 ```
 
 ---
@@ -615,25 +707,26 @@ Starting an agent:
 ```
 src/
   confirm.rs            # Confirmations, Fingerprint, ConfirmError (generic)
-  names.rs              # normalize, NameError
+  names.rs              # validate, NameError
   config.rs             # + start_agent_kinds, start_agent_denied_args
   speech.rs             # + new sentences
   herdr/
     snapshot.rs         # Snapshot, Workspace, Tab, Pane, Agent
   mcp/
     mod.rs              # seven tools registered, instructions appended
-    resolve.rs          # target resolution and candidates (pure)
+    tool.rs             # + ToolHerdr::command_with_timeout
+    resolve.rs          # target resolution, miss and collision answers (pure)
     workspace/
       list.rs
       create.rs
       rename.rs
       switch_to.rs
       close.rs
-      start_agent.rs    # + denied-argument and character rules (pure)
+      start_agent.rs    # + denied-argument rule (pure)
       name_agent.rs
 tests/
   workspace_tools.rs    # every tool against a stub Herdr
-  fixtures/snapshot.json  # recorded from Herdr 0.7.5
+  fixtures/snapshot.json  # recorded from Herdr 0.7.5, with unlabeled and duplicate entries
 ```
 
 ---
@@ -657,41 +750,48 @@ tests/
   - [ ] `switch_to` brings the workspace, tab, pane or agent to the front.
     (US-04 AC-3)
   - [ ] The first `close` closes nothing and names everything that would
-    close, including working agents. Only the second call with a valid code
-    closes. A missing, wrong, expired or reused code, or a changed target,
-    closes nothing. (US-04 AC-4)
-  - [ ] `list` marks unnamed agents. `name_agent` sets the Herdr agent name,
-    normalized. The server instructions carry the naming and closing rules.
-    (US-03 AC-4, AC-5)
+    close, including working agents and any tab closed or replaced. Only the
+    second call with a valid code closes. A missing, wrong, expired or reused
+    code, or a changed target, closes nothing. (US-04 AC-4)
+  - [ ] `list` shows unnamed agents. `name_agent` sets the Herdr agent name.
+    The server instructions carry the naming and closing rules. (US-03 AC-4,
+    AC-5)
   - [ ] `start_agent` starts only configured kinds, refuses denied args with a
-    reason, creates the pane first, then starts the agent, and returns
-    quickly.
-  - [ ] `list` gives one line per workspace by default, details only for a
-    named workspace, and no ids anywhere.
+    reason, creates the pane first, then starts the agent, and answers within
+    the tool deadline.
+  - [ ] `list` returns every workspace, tab, pane and agent with its status,
+    narrowed by the optional `workspace` and `tab` filters. Names resolve by
+    label, then id, then agent name; a miss or a collision changes nothing and
+    lists the candidates with their ids; ids appear nowhere else.
 
 ### Tasks
 
 #### T1: Target resolution and `list`
-- **What it delivers**: the typed snapshot, target resolution with closest
-  candidates, and the `list` tool.
-- **Design sections**: Components → `snapshot`, `resolve`; Contracts → Target
-  resolution, `list`.
-- **Acceptance**: unit tests over the recorded snapshot cover exact and
-  case-insensitive matches, tab and workspace numbers, panes by agent name,
-  scope by workspace, ambiguous names, and up to three candidates when nothing
-  matches; `list` without a workspace gives one line per workspace with
-  counts, with one gives its tabs, panes and agents, marks agents with no
-  agreed name, and no result contains an id or a path.
+- **What it delivers**: the typed snapshot, name validation, target
+  resolution with miss and collision answers, and the `list` tool.
+- **Design sections**: Components → `snapshot`, `resolve`, `names`; Contracts
+  → Name format, Uniqueness, Target resolution, `list`.
+- **Acceptance**: unit tests over the recorded snapshot cover resolution by
+  label, by id and by agent name (panes only), lookups limited to the
+  requested kind and workspace, a collision within one step and across steps
+  (no pick, every candidate with label, id, parent and agent), a miss (every
+  entity of the kind), an id from another workspace, and the name format;
+  `list` returns everything with no filter, one workspace or one tab with
+  filters, and shows agents with no agreed name.
 
 #### T2: `create`, `rename` and `switch_to`
 - **What it delivers**: the three tools.
-- **Design sections**: Contracts → `create`, `rename`, `switch_to`.
-- **Acceptance**: against a stub Herdr, each kind sends the expected method
-  and parameters through `command`; a workspace with a missing, nonexistent or
-  non-directory path creates nothing and says why; `~` is
-  expanded; a pane gets direction and ratio, and a ratio outside (0, 1) is
-  refused; a duplicate sibling name is refused; manual check on live Herdr:
-  each item appears, is renamed and comes to the front.
+- **Design sections**: Contracts → `create`, `rename`, `switch_to`,
+  Uniqueness.
+- **Acceptance**: against a stub Herdr, each kind sends the expected methods
+  and parameters through `command` with `focus: false`; a workspace with a
+  missing, nonexistent or non-directory path creates nothing; `~` is
+  expanded; a tab's first pane gets `pane_name` or the tab's label; a pane
+  gets direction and ratio, `in` naming a tab splits its last pane, and a
+  ratio outside (0, 1) is refused; an invalid name and a name taken in scope
+  are refused before anything is sent; a missing `workspace` is refused;
+  manual check on live Herdr: each item appears, is renamed and comes to the
+  front, and a new tab or pane starts in the workspace's folder.
 
 #### T3: Generic confirmation codes and `close`
 - **What it delivers**: `confirm` and the `close` tool.
@@ -700,28 +800,33 @@ tests/
 - **Acceptance**: unit tests on `Confirmations`: a code works once, expires
   after its TTL, is refused for another action, and the 33rd pending code
   drops the oldest; against a stub Herdr: the first call sends no close
-  method and names every agent with its status; the second call closes only
-  with a valid code for the same kind and target; a missing, wrong, expired,
-  reused or mismatched code, or a changed pane or agent set or status, sends
-  no close method; manual check on live Herdr: closing a tab with a working
-  agent is previewed, then closed after the second call.
+  method, names every agent with its status, and says when the tab closes
+  too or a replacement tab appears; the second call closes only with a valid
+  code for the same kind and target; a missing, wrong, expired, reused or
+  mismatched code, or a pane or agent that appeared, disappeared or was
+  renamed, sends no close method, while a status change alone does not
+  block; manual check on live Herdr: closing a tab with a working agent is
+  previewed, then closed after the second call, and closing the last pane of
+  a workspace's last tab matches the preview.
 
 #### T4: `start_agent`, `name_agent`, settings and server instructions
-- **What it delivers**: the two tools, `names`, the two settings, and the
-  appended server instructions.
-- **Design sections**: Components → `names`, `config`; Contracts → Agent
-  names, `name_agent`, `start_agent`, Settings, Server instructions.
-- **Acceptance**: the shell-injection spike (Open Questions) is done first
-  and its result recorded; unit tests on `normalize` ("Front End" →
-  `front-end`) and each `NameError`; the denied-argument rule refuses each
-  default entry in its plain, `=` and two-argument forms and in a single
-  element with a space, and accepts `--model opus`; against a stub Herdr: an
-  unconfigured kind or denied argument creates nothing; `pane.split` comes
-  before `agent.start`; an agent that is not ready in time gives "isn't ready
-  yet" well inside the deadline; a taken name is refused; `name_agent` sends
-  `agent.rename` with the normalized name; the handler's `initialize`
-  response carries the appended instructions; manual check on live Herdr: a
-  claude agent starts in a new pane with its name, and `list` shows it.
+- **What it delivers**: the two tools, `ToolHerdr::command_with_timeout`,
+  the two settings, and the appended server instructions.
+- **Design sections**: Components → `ToolHerdr`, `config`; Contracts →
+  `name_agent`, `start_agent`, Settings, Server instructions.
+- **Acceptance**: what `agent.start` returns when the agent is not ready in
+  time is checked on an isolated Herdr session first, and the matching branch
+  is built; the denied-argument rule refuses each default entry in its plain,
+  prefix, `=` and two-argument forms and in a single element with a space,
+  and accepts `--model opus`, a bare `--` and arguments with spaces or
+  quotes; against a stub Herdr: an unconfigured kind, a denied argument or an
+  invalid or taken name creates nothing; `pane.split` comes before
+  `agent.start`; an agent not ready in time leaves the pane and says so
+  within the tool deadline; `name_agent` sends `agent.rename` for the agent
+  in the resolved pane and refuses a pane with no agent; the handler's
+  `initialize` response carries the appended instructions; manual check on
+  live Herdr: a claude agent starts in a new pane with its name, and `list`
+  shows it.
 
 ---
 
@@ -731,76 +836,78 @@ tests/
 |----------|---------|-----|
 | Design altitude? | Full document | Seven tools, a reusable confirmation mechanism and a security setting. |
 | Which stories? | US-04 (all criteria) and US-03 AC-4, AC-5 | Agreed names belong with organizing; F4 keeps prompting (US-03 AC-1–AC-3, AC-6). |
-| Result size cap (NFR-03)? | None in this design; NFR-03 stays open | Lists are short by default; pagination is a possible future feature if size becomes a real problem. |
+| Result size cap (NFR-03)? | None in this design; NFR-03 stays open | Pagination is a possible future feature if size becomes a real problem. |
 | Tool shape? | Seven verb tools with a `kind` parameter | Fewer tools than one per action and kind; clearer schemas than one `manage` tool. |
-| How are things targeted? | Spoken names, case-insensitive, never ids; closest candidates when nothing or several match | Voice has no ids; the assistant asks instead of guessing. |
+| Where do names and ids live? | In Herdr only; read fresh on every call; Parrot stores no names, ids or layout | Labels survive restarts, ids change, and a copy drifts when the owner edits by hand. → ADR-007 |
+| How are targets resolved? | One string per kind: label, then Herdr id, then (panes) the running agent's name; only within the requested kind | Names are the normal way; ids disambiguate; ids contain `:` and names can't, so they never clash. |
+| Ambiguous target? | Never picked; every candidate returned with label, id, parent and agent | Acting on a guess could close the wrong thing. |
+| Unknown target? | Every entity of that kind returned with labels and ids; no fuzzy matching | The assistant chooses; near matches invite mistakes. |
+| Are ids spoken? | Never; accepted as input, shown in `list`, miss and collision answers | Voice has no use for them; the assistant needs them to retry. |
+| Is the workspace optional? | Required on every tool that acts inside one; no focused-workspace fallback; `list` filters optional | A voice user can't see which workspace is focused. |
+| Positions ("tab 2")? | Not supported | Positions change as soon as something closes. |
+| Name format? | `[a-z][a-z0-9_-]{0,31}` for every kind; Parrot validates, the assistant proposes the normalized form | One rule everywhere, Herdr's own; the user agrees to the exact name. |
+| Name uniqueness? | Workspaces global, tabs per workspace, panes per workspace, agents global; refused on create and rename | Pane ids are numbered per workspace; hand-made duplicates surface as collisions. |
+| Unlabeled tabs and panes? | By id from `list` or a miss answer, a pane by its agent's name, or labeled first | No position-based names. |
+| What does `list` return? | Everything with statuses, optional `workspace` and `tab` filters; no counting in Parrot | The assistant summarizes when it speaks. |
 | Where does a new workspace live? | An explicit `path` the user says; `~` expanded; must exist | No guessing or searching for project folders. |
 | Folder of new tabs and panes? | The workspace's folder, unless `path` overrides it | The usual case needs no folder spoken. |
-| How is a new pane placed? | Split `right` or `down` next to a given pane, optional initial `ratio` | Matches `pane.split`; later layout changes are F10. |
-| How is closing confirmed? | Server-issued, single-use code from a first call that closes nothing; re-checked on use | A flag can be sent on the first call; elicitation is impossible on a stateless server and voice needs a spoken yes. → ADR-005 |
-| How long does a code live? | About 1–2 minutes (2 minutes) | Long enough to read a preview aloud and hear an answer. |
-| Which closes need it? | Every close, of any kind | "Confirmation applies before closing any agent." |
-| What if the target changed? | Refuse and start over | The user agreed to what they heard, not to the new state. |
-| Does it prove the user said yes? | No; it forces the assistant to ask | The server cannot hear the user. Push approval is a future idea. |
-| Where are agreed names stored? | Herdr agent names via `agent.rename`; pane labels stay the panes' own names | Unique, validated and accepted by every `agent.*` call. → ADR-006 |
+| First pane of a new tab? | Labeled `pane_name`, or the tab's label | A tab always creates a pane; it should have a name. |
+| How is a new pane placed? | Split `right` (default) or `down` next to a pane, or a tab's last pane; optional initial `ratio` | Matches `pane.split`; later layout changes are F10. |
+| Focus on create? | `focus: false`; `switch_to` brings things forward | The assistant never steals focus from the owner. |
+| How is closing confirmed? | Server-issued, single-use code from a first call that closes nothing; re-checked on use | A flag can be sent on the first call; elicitation is impossible on a stateless server. → ADR-005 |
+| What does the re-check compare? | Which panes and agents exist and their names; not status | The preview already says what is working. → ADR-005 |
+| Codes? | 8 characters, 2 minutes, at most 32 pending; "don't read aloud" lives in the server instructions | Long enough to read a preview and hear an answer. |
+| Which closes need it? | Every close; close kinds are workspace, tab and pane; an agent closes with its pane | "Confirmation applies before closing any agent." |
+| Last pane or last tab? | The preview says the tab closes, and that Herdr opens a replacement tab when it was the last | Herdr does both (owner's test). |
+| Does it prove the user said yes? | No; it forces the assistant to ask | The server cannot hear the user. |
+| Where are agreed names stored? | Herdr agent names via `agent.rename`; pane labels stay the panes' own names | Unique and accepted by every `agent.*` call. → ADR-006 |
 | After an agent restarts? | Its name is gone; the assistant proposes again, perhaps the pane's label | Herdr clears agent names on exit. → ADR-006 |
-| Is naming confirmed by code? | No; server instructions only | Naming is reversible; DES-001 already ships the rule. |
-| Spoken names that break Herdr's rule? | Normalized (lowercase, spaces to hyphens); still invalid or taken → spoken reason | "Front End" should just work. |
+| Is naming confirmed by code? | No; server instructions only | Naming is reversible. |
 | Which agents can be started? | Kinds in `start_agent_kinds`, default `["claude"]` | Plain config, no ADR. |
-| Extra arguments? | Passed through as given; no per-provider fields | The assistant formats them per CLI; typed fields go stale. |
-| Permission-bypass flags? | Refused by `start_agent_denied_args`, with a spoken reason | A token holder must not start an agent with its own checks off. |
-| Does `start_agent` wait for the agent? | No: pane first, short `agent.start`, "isn't ready yet" if needed | Herdr's 30 s wait exceeds the 3 s call limit and 10 s tool deadline. |
+| Extra arguments? | Passed through as given; no per-provider fields; no character rule | Herdr passes them as argv with no shell (spike). |
+| Permission-bypass flags? | Refused by `start_agent_denied_args`, including prefixes, `=` and two-argument forms | A token holder must not start an agent with its own checks off. |
+| How long does `start_agent` wait? | `agent.start` with a 5 s readiness cap; the pane stays if the agent doesn't start | Herdr reports ready or not; 30 s would far exceed the tool deadline. |
 | Moving panes between tabs? | Out of scope | `pane.move` is reported to kill the agent in the moved pane. |
 | Layout control? | New US-10 and EPIC001-F10, designed later as DES-005 | Keeps F6 one feature. |
 | Guarding Parrot's own pane? | Not needed | Parrot runs as a LaunchAgent outside any Herdr session (assumption). |
-| Shell metacharacters in arguments? | Refused until the spike settles it | `agent.start` may type the command into a shell. |
 
 ---
 
 ## Open Questions
 
-- **Shell injection (blocks T4).** Does Herdr's `agent.start` pass `args`
-  through a shell? It needs an idle shell pane at its prompt, so it may type
-  the command line. If it does, an argument with shell metacharacters could
-  run commands. A spike in an isolated `herdr --session <name>` must check
-  this, for example with an argument containing `;`, `$(…)` and quotes,
-  before T4 is built. Until then the argument character rule refuses anything
-  outside `[A-Za-z0-9._,:/=@+-]`.
-- **Last pane.** Does closing the last pane of a tab also close the tab (and
-  the last tab its workspace)? If so, the preview must say so.
-- **Workspace folder.** The snapshot has no workspace folder. Proposed: omit
-  `cwd` on `tab.create` and `pane.split` and let Herdr use the workspace's
-  folder; if Herdr does not, use the folder of the workspace's first pane.
-  To check on live Herdr in T2.
-- **Abbreviated flags.** Some CLIs accept an unambiguous prefix of a long
-  option (`--dangerously-skip`). Should the deny rule also refuse prefixes of
-  denied flags?
-- **Shell readiness.** The 100 ms poll of `pane.process_info` for up to 1.5 s,
-  and Herdr's error when `agent.start` finds no idle shell, are to confirm on
-  live Herdr in T4.
+- **`agent.start` when not ready (verified in T4).** The help says success
+  means the agent is ready; what it returns at the 5 s timeout, and whether
+  the agent keeps starting, is checked on an isolated session before T4 is
+  built. Both branches are specified in `start_agent`.
+- **Shell readiness (verified in T4).** The 100 ms poll of
+  `pane.process_info` for up to 1 s, and Herdr's error when `agent.start`
+  finds no shell prompt.
+- **Replacement tab on `tab.close` (verified in T3).** The owner saw Herdr
+  open a new tab when the last pane of the last tab closed; T3 confirms the
+  same for `tab.close` on the last tab.
 
-Details picked in this design, for the owner to confirm:
+Details picked in this iteration, for the owner to confirm:
 
-- An optional `workspace` input on `create`, `rename`, `switch_to`, `close`,
-  `start_agent` and `name_agent` scopes the lookup; without it, every
-  workspace is searched (and `create` tab uses the focused workspace).
-- Workspace and tab numbers match only an all-digit target.
-- A pane also resolves by the agreed name of its agent, and an agent by its
-  pane's label, so "close backend" and "name the agent in runner" work.
-- `close` kinds are workspace, tab and pane; an agent is closed by closing its
-  pane.
-- `in` naming a tab splits the tab's last pane.
-- Closest candidates: up to three, prefix then substring then edit distance
-  2; up to five names listed when none are close.
-- New items are created with `focus: false`; `switch_to` brings them forward.
-- A rename that duplicates a sibling's label is refused.
-- `list` counts `working` and `idle`, and names `blocked`, `done` and
-  `unknown` only when present.
-- Codes: 8 lowercase letters and digits, 2-minute TTL, at most 32 pending
-  (oldest dropped); the code goes in the result text with "Never read the
-  code aloud."
-- `agent.start` gets `timeout_ms: 2000`; a pane whose agent fails to start is
-  left in place.
+- `name_agent` takes a `pane` target (label, id or agent name) and names the
+  agent running in it, so an unnamed agent is reachable.
+- `switch_to` kind `agent` resolves by agent name, then by its pane's id.
+- `create` pane and `start_agent`: `in` is tried as a pane first, then as a
+  tab.
+- `start_agent` leaves the new pane unlabeled; it is addressed by its agent's
+  name.
+- Matching is exact and case-sensitive, since every name is lowercase.
+- `ToolHerdr::command_with_timeout` gives `agent.start` a 6 s per-call limit.
+
+## Future ideas
+
+Not in this design; added only if a real need appears.
+
+- Ranking candidates by edit distance on a miss, once there are more than
+  about 20 entities of a kind.
+- `stop_agent`: end an agent gracefully (for example `/exit`, then wait)
+  without closing its pane.
+- Approval of critical actions by push notification.
+- Pagination of `list`, if result size becomes a real problem (NFR-03).
 
 ---
 
@@ -817,5 +924,6 @@ Details picked in this design, for the owner to confirm:
 - [ADR-002: streamable HTTP only](../adr/ADR-002-streamable-http-only.md)
 - [ADR-005: server-issued confirmation codes](../adr/ADR-005-server-issued-confirmation-codes.md)
 - [ADR-006: agreed names are Herdr agent names](../adr/ADR-006-agreed-names-are-herdr-agent-names.md)
-- [Research: technical notes](../research/technical-notes.md)
+- [ADR-007: Herdr is the source of truth](../adr/ADR-007-herdr-is-the-source-of-truth.md)
+- [Research: technical notes, spikes](../research/technical-notes.md#spikes-for-workspaces-by-voice-herdr-075-2026-12-23)
 - [Tracker](../tracker.md)

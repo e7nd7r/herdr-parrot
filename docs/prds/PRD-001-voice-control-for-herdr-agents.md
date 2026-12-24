@@ -19,6 +19,7 @@ changelog:
   - 2026-12-23: EPIC001-F8 in progress: US-08, US-05 AC-1/AC-2 (sign-in) and NFR-01 built under DES-002; verdicts wait for the sign-in demo with both clients
   - 2026-12-23: DES-004 (draft) designs EPIC001-F6: US-04 and US-03 AC-4/AC-5 (agreed names move from F4 to F6)
   - 2026-12-23: US-10 "Arrange panes by voice" added for EPIC001-F10 (layout control split out of F6); Deferred narrowed to reordering workspaces and tabs, and saved layouts
+  - 2026-12-23: DES-004 iteration 2 after owner review round 1: names resolve from Herdr on every call (ADR-007); US-03 and US-04 criteria unchanged
 ---
 
 # PRD-001: Voice control for Herdr agents

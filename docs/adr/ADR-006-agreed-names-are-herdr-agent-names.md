@@ -34,9 +34,12 @@ by voice, so pane labels already have an owner.
 ## Decision
 
 Agreed names are Herdr agent names, set with `agent.rename`. Pane labels stay
-the panes' own names, set only by renaming a pane. Spoken names are
-normalized to Herdr's rule (lowercase, spaces to hyphens); anything still
-invalid, or already taken, is refused with a spoken reason.
+the panes' own names, set only by renaming a pane. Parrot validates names
+against Herdr's rule and refuses invalid or taken ones; it never rewrites
+them. When the user says a name with spaces or capitals, the assistant
+proposes the normalized form (`front-end` for "Front End") and uses it after
+the user agrees. Like every name, agent names are read from Herdr on each
+call and never stored in Parrot (ADR-007).
 
 It beats the pane label because uniqueness and `agent.*` targeting come from
 Herdr itself, and it beats keeping both because there is one source of truth.
@@ -46,8 +49,8 @@ Herdr itself, and it beats keeping both because there is one source of truth.
 - Later features target agents by name with no lookup table in Parrot.
 - After an agent restarts its name is gone; `list` shows it as having no
   agreed name and the assistant proposes again, perhaps the pane's label.
-- Names are limited to Herdr's character set; "Front End" is stored as
-  `front-end`.
+- Names are limited to Herdr's character set, and the same format applies to
+  workspace, tab and pane labels so one rule covers every name.
 - Naming is guarded by the server instructions only, not by a confirmation
   code: it is reversible.
 - Revisit if Herdr keeps agent names across restarts, or if losing names on

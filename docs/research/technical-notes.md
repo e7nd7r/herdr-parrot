@@ -132,6 +132,33 @@ agents.
   anything.
 - **Latency:** aim for tool calls under 1 second so voice replies don't stall.
 
+## Spikes for workspaces by voice, Herdr 0.7.5 (2026-12-23)
+
+Run by the owner in an isolated session (`herdr --session prueba`), never in
+the working session, except the readiness note, which comes from the CLI
+help alone. They settle questions from DES-004.
+
+- **`agent.start` arguments reach the agent as argv, with no shell.**
+  Command:
+  `herdr agent start prueba --kind claude --pane <pane> -- --append-system-prompt 'hola; touch /tmp/parrot-inj $(touch /tmp/parrot-inj2)'`.
+  Neither `/tmp/parrot-inj` nor `/tmp/parrot-inj2` was created, and the
+  agent, asked about the end of its system prompt, quoted the whole string
+  literally. Arguments after `--` are passed to the executable as given, so
+  spaces, quotes and shell metacharacters are harmless.
+- **`agent.start` waits for readiness.** `herdr agent start --help`: "Success
+  means the expected agent was detected in the same terminal and is ready for
+  input"; `--timeout <MS>` waits for interactive readiness (default 30000, max
+  300000); the pane must be at its interactive shell prompt.
+- **Labels work and persist.** `herdr workspace rename`, `herdr tab rename`
+  and `herdr pane rename` all work. Each label shows as a `label` field in
+  `workspace list`, `tab list` and `pane list`, and in the sidebar. After a
+  detach, `herdr session stop prueba` and `herdr --session prueba`, all three
+  labels were still there.
+- **Pane ids are numbered per workspace** (for example `wF:p4`), not per tab.
+- **Closing the last pane of a tab closes the tab.** If it was the
+  workspace's last tab, Herdr creates a new tab with one empty pane, so a
+  workspace is never empty. If other tabs remain, the tab just closes.
+
 ## Prior art
 
 | Project | What it does |

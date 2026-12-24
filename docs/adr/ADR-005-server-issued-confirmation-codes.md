@@ -40,10 +40,15 @@ Later features will have other dangerous actions that need the same guard.
 Dangerous actions take two calls. The first does nothing and returns exactly
 what would happen, plus a code. Codes are random, single use, expire after
 about two minutes, and are bound to one action, one target and a fingerprint
-of what was described. Pending codes live in memory in the running server.
+of what was described. For a close, the fingerprint is which panes and
+agents would close and their names; agent status is left out, because the
+description already says what is working and a status flip changes nothing
+about the decision. Pending codes live in memory in the running server.
 On the second call Parrot spends the code, takes a fresh look at the target
-and acts only if it still matches the fingerprint; otherwise it refuses and
-the flow starts over. The mechanism is generic: it knows actions, targets and
+and acts only if it still matches the fingerprint (nothing appeared,
+disappeared or was renamed); otherwise it refuses and the flow starts over.
+Pending codes are the only state Parrot keeps, and they are about pending
+actions, not about Herdr (ADR-007). The mechanism is generic: it knows actions, targets and
 fingerprints, not Herdr or closing. Every close, of any kind, uses it.
 
 It beats a flag because the code cannot exist before the description was
@@ -53,7 +58,8 @@ can act. It beats elicitation because it needs nothing from the transport.
 ## Consequences
 
 - The assistant always has the preview in hand before acting, and the server
-  instructions tell it to read it aloud and wait for a clear yes.
+  instructions tell it to read it aloud, wait for a clear yes and never read
+  the code aloud; the result text itself carries only the code.
 - It does not prove the user said yes: an assistant that ignores its
   instructions can send the code straight back. Approval by push notification
   for critical actions is a possible later step.
