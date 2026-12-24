@@ -12,15 +12,38 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::time::timeout;
 
+use super::resolve::Unresolved;
 use crate::{
-    herdr::{HerdrClient, HerdrError, HerdrInfo},
+    herdr::{HerdrClient, HerdrError, HerdrInfo, Snapshot},
     speech,
 };
 
+/// Why a tool did not succeed.
+#[derive(Debug, thiserror::Error)]
+pub enum ToolError {
+    /// A Herdr call failed.
+    #[error(transparent)]
+    Herdr(#[from] HerdrError),
+    /// The tool refused, in a sentence ready to say.
+    ///
+    /// Definite: nothing more was or will be sent for this call. A tool that
+    /// refuses after a command went out must account for it in the sentence,
+    /// because the runner then never says that something was sent.
+    #[error("{0}")]
+    Refused(String),
+}
+
+impl From<Unresolved> for ToolError {
+    fn from(unresolved: Unresolved) -> Self {
+        Self::Refused(unresolved.to_string())
+    }
+}
+
 /// Runs tools against one Herdr.
 ///
-/// A handler keeps this instead of a [`HerdrClient`], so [`run`](Self::run) is
-/// the only way its tools can reach Herdr.
+/// A handler keeps this instead of a [`HerdrClient`], so [`run`](Self::run) and
+/// [`run_with_deadline`](Self::run_with_deadline) are the only ways its tools
+/// can reach Herdr.
 #[derive(Debug, Clone)]
 pub struct ToolRunner {
     herdr: HerdrClient,
@@ -29,7 +52,7 @@ pub struct ToolRunner {
 
 /// Herdr as seen by one run of one tool.
 ///
-/// Only [`ToolRunner::run`] creates it, and only it can send commands. A
+/// Only [`ToolRunner`] creates it, and only it can send commands. A
 /// command sent any other way could go out without the runner knowing, and be
 /// reported as failed when its outcome is unknown:
 ///
@@ -62,6 +85,15 @@ impl ToolHerdr {
     /// As for [`HerdrClient::call`].
     pub async fn ping(&self) -> Result<HerdrInfo, HerdrError> {
         self.client.ping().await
+    }
+
+    /// Asks Herdr for everything open right now.
+    ///
+    /// # Errors
+    ///
+    /// As for [`HerdrClient::call`].
+    pub async fn snapshot(&self) -> Result<Snapshot, HerdrError> {
+        self.client.snapshot().await
     }
 
     /// Sends a read-only request; see [`HerdrClient::call`].
@@ -104,7 +136,8 @@ impl ToolRunner {
         Self { herdr, deadline }
     }
 
-    /// Runs one tool, logs its outcome and words the result.
+    /// Runs one tool within the usual deadline, logs its outcome and words the
+    /// result.
     ///
     /// Once a command may have reached Herdr, an unknown outcome is reported as
     /// unconfirmed instead of failed, so that nobody retries and does it twice.
@@ -114,7 +147,20 @@ impl ToolRunner {
         body: impl FnOnce(ToolHerdr) -> F,
     ) -> CallToolResult
     where
-        F: Future<Output = Result<String, HerdrError>>,
+        F: Future<Output = Result<String, ToolError>>,
+    {
+        self.run_with_deadline(name, self.deadline, body).await
+    }
+
+    /// As [`run`](Self::run), within this tool's own `deadline`.
+    pub async fn run_with_deadline<F>(
+        &self,
+        name: &'static str,
+        deadline: Duration,
+        body: impl FnOnce(ToolHerdr) -> F,
+    ) -> CallToolResult
+    where
+        F: Future<Output = Result<String, ToolError>>,
     {
         let started = Instant::now();
         // New for every run, so one tool's command never colours another's outcome.
@@ -123,7 +169,7 @@ impl ToolRunner {
             client: self.herdr.clone(),
             command_started: Arc::clone(&command_started),
         };
-        let result = timeout(self.deadline, body(herdr)).await;
+        let result = timeout(deadline, body(herdr)).await;
         let command_started = command_started.load(Ordering::Relaxed);
 
         let say = |sentence: &str| vec![ContentBlock::text(sentence)];
@@ -133,7 +179,10 @@ impl ToolRunner {
         };
         let (outcome, reply) = match result {
             Ok(Ok(sentence)) => ("ok", CallToolResult::success(say(&sentence))),
-            Ok(Err(error)) => {
+            Ok(Err(ToolError::Refused(sentence))) => {
+                ("refused", CallToolResult::error(say(&sentence)))
+            }
+            Ok(Err(ToolError::Herdr(error))) => {
                 tracing::warn!(tool = name, %error, "Herdr call failed");
                 let is_definite = match error {
                     HerdrError::NotRunning
