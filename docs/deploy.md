@@ -67,9 +67,9 @@ example `HERDR_PARROT_LISTEN=127.0.0.1:9000`.
 herdr-parrot serve
 ```
 
-It runs until Ctrl-C and must be running for any client to work. Settings are
-read at startup, so restart it after editing `config.toml`; signed-in clients
-stay signed in. `HERDR_SOCKET_PATH` selects a Herdr socket other than
+It runs until Ctrl-C or SIGTERM, finishing the requests in flight, and must be
+running for any client to work. Settings are read at startup, so restart it
+after editing `config.toml`; signed-in clients stay signed in. `HERDR_SOCKET_PATH` selects a Herdr socket other than
 `~/.config/herdr/herdr.sock`.
 
 ## 4. Run it at login (macOS)
@@ -85,7 +85,7 @@ just service-logs        # should show "listening on http://127.0.0.1:8787"
 
 | Command | Effect |
 |---------|--------|
-| `just service-install` | Installs the LaunchAgent, or updates it, and starts it |
+| `just service-install` | Installs the LaunchAgent, or updates it, and starts it, even if it was disabled |
 | `just service-start` | Starts it after a stop |
 | `just service-stop` | Stops it until the next login or `service-start` |
 | `just service-restart` | Restarts it; needed after editing `config.toml` |
@@ -94,8 +94,12 @@ just service-logs        # should show "listening on http://127.0.0.1:8787"
 
 To update Parrot, run `just install` and then `just service-restart`.
 
-The log is `~/Library/Logs/herdr-parrot/herdr-parrot.log`. Nothing rotates it; to
-clear it, delete it and run `just service-restart`.
+The log is `~/Library/Logs/herdr-parrot/herdr-parrot.log`. When it is over 10 MB,
+`just service-restart`, or `just service-start` after a stop, renames it to
+`herdr-parrot.log.old`, replacing the previous old copy, and a new log begins.
+Nothing rotates it while Parrot runs, and strangers who find the public address
+can add lines to it, so restart now and then. Request paths are cut at 200
+characters to slow that down.
 
 The LaunchAgent does not see variables set in your shell, such as `RUST_LOG`,
 `HERDR_SOCKET_PATH` or `HERDR_PARROT_*`. Put settings in `config.toml`. For the

@@ -5,6 +5,7 @@ binary := cargo_root / "bin/herdr-parrot"
 template := justfile_directory() / "deploy" / label + ".plist"
 plist := home_directory() / "Library/LaunchAgents" / label + ".plist"
 log := home_directory() / "Library/Logs/herdr-parrot/herdr-parrot.log"
+max_log_bytes := "10000000"
 
 # List the recipes
 default:
@@ -16,11 +17,11 @@ fmt *args:
 
 # Run clippy; any warning is an error
 lint:
-    cargo clippy --workspace --all-targets --all-features -- -D warnings
+    cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
 # Run the tests
 test:
-    cargo test --workspace
+    cargo test --locked --workspace
 
 # Everything that must pass before a push; changes no file
 check: (fmt "--check") lint test
@@ -47,8 +48,11 @@ service-install: _require-binary service-stop && service-start
     plutil -replace StandardOutPath -string {{ quote(log) }} "$new"
     plutil -replace StandardErrorPath -string {{ quote(log) }} "$new"
     mv "$new" {{ quote(plist) }}
+    # launchd remembers a disabled service even after it is removed, and
+    # refuses to load it.
+    launchctl enable {{ quote(domain / label) }}
 
-# Start the LaunchAgent; does nothing if it is running
+# Start the LaunchAgent, setting an oversized log aside; does nothing if it is running
 [macos]
 service-start:
     #!/usr/bin/env bash
@@ -60,6 +64,12 @@ service-start:
     if launchctl print {{ quote(domain / label) }} >/dev/null 2>&1; then
         launchctl kickstart {{ quote(domain / label) }}
     else
+        # Only while the service is unloaded: a running one would keep writing
+        # to the renamed file.
+        log={{ quote(log) }}
+        if [[ -f "$log" ]] && (( $(wc -c <"$log") > {{ max_log_bytes }} )); then
+            mv -f "$log" "$log.old"
+        fi
         launchctl bootstrap {{ quote(domain) }} {{ quote(plist) }}
     fi
 
@@ -70,14 +80,15 @@ service-stop:
     set -euo pipefail
     loaded() { launchctl print {{ quote(domain / label) }} >/dev/null 2>&1; }
     loaded || exit 0
+    # The wait is longer than the plist's ExitTimeOut.
     # bootout can return, even with an error, before the job is gone, and
     # loading it again fails until then. Only its absence proves success.
     launchctl bootout {{ quote(domain / label) }} || true
-    for _ in {1..50}; do
+    for _ in {1..100}; do
         loaded || exit 0
         sleep 0.2
     done
-    echo "The LaunchAgent is still loaded after 10 seconds." >&2
+    echo "The LaunchAgent is still loaded after 20 seconds." >&2
     exit 1
 
 # Restart the LaunchAgent, reading its plist again
