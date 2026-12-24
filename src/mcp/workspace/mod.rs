@@ -3,6 +3,7 @@
 mod create;
 mod folder;
 mod list;
+mod policy;
 mod rename;
 mod shared;
 mod switch_to;
@@ -12,6 +13,7 @@ use rmcp::{handler::server::wrapper::Parameters, model::CallToolResult, tool, to
 use super::Parrot;
 use create::CreateInput;
 use list::ListInput;
+pub use policy::WorkspacePolicy;
 use rename::RenameInput;
 use switch_to::SwitchToInput;
 
