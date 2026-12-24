@@ -9,15 +9,14 @@ use std::time::Duration;
 
 use rmcp::{
     ServerHandler,
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig},
-    tool, tool_handler, tool_router,
+    handler::server::router::tool::ToolRouter,
+    model::{Implementation, ServerCapabilities, ServerConfig},
+    tool_handler,
 };
 
 use crate::herdr::HerdrClient;
 
 pub use tool::{ToolError, ToolHerdr, ToolRunner};
-use workspace::list::{self, ListInput};
 
 /// Sent to every client when it connects.
 const INSTRUCTIONS: &str = "\
@@ -32,9 +31,9 @@ Never rename an agent without asking.";
 #[derive(Debug, Clone)]
 pub struct Parrot {
     tools: ToolRunner,
+    tool_router: ToolRouter<Self>,
 }
 
-#[tool_router]
 impl Parrot {
     /// A handler whose tools reach Herdr through `herdr` and answer within
     /// `tool_deadline`.
@@ -42,32 +41,14 @@ impl Parrot {
     pub fn new(herdr: HerdrClient, tool_deadline: Duration) -> Self {
         Self {
             tools: ToolRunner::new(herdr, tool_deadline),
+            // Every module's router is added here; the tools of one that is
+            // missing are never offered.
+            tool_router: Self::status_router() + Self::workspace_router(),
         }
-    }
-
-    /// Reports whether Herdr is reachable and compatible.
-    #[tool(
-        description = "Check that Herdr is reachable, and how many agents it has",
-        annotations(read_only_hint = true)
-    )]
-    async fn parrot_status(&self) -> CallToolResult {
-        self.tools.run("parrot_status", status::status).await
-    }
-
-    /// Lists what is open in Herdr.
-    #[tool(
-        description = "List Herdr's workspaces, tabs, panes and agents, with their names, ids and \
-                       agent status: everything, or one workspace, or one tab of a workspace",
-        annotations(read_only_hint = true)
-    )]
-    async fn list(&self, Parameters(input): Parameters<ListInput>) -> CallToolResult {
-        self.tools
-            .run("list", |herdr| list::list(herdr, input))
-            .await
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for Parrot {
     // rmcp's default identity is expanded inside the rmcp crate and would
     // report "rmcp" as the server name, so the identity is set from this

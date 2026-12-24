@@ -1,10 +1,23 @@
 //! `parrot_status`: is Herdr there, and can Parrot work with it?
 
+use rmcp::{model::CallToolResult, tool, tool_router};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use super::{ToolError, ToolHerdr};
+use super::{Parrot, ToolError, ToolHerdr};
 use crate::herdr::{HerdrError, MIN_PROTOCOL};
+
+#[tool_router(router = status_router, vis = "pub(super)")]
+impl Parrot {
+    /// Reports whether Herdr is reachable and compatible.
+    #[tool(
+        description = "Check that Herdr is reachable, and how many agents it has",
+        annotations(read_only_hint = true)
+    )]
+    async fn parrot_status(&self) -> CallToolResult {
+        self.tools.run("parrot_status", status).await
+    }
+}
 
 #[derive(Deserialize)]
 struct AgentList {
@@ -13,7 +26,7 @@ struct AgentList {
     agents: Vec<IgnoredAny>,
 }
 
-pub(super) async fn status(herdr: ToolHerdr) -> Result<String, ToolError> {
+async fn status(herdr: ToolHerdr) -> Result<String, ToolError> {
     let info = herdr.ping().await?;
     if info.protocol < MIN_PROTOCOL {
         return Err(HerdrError::UnsupportedProtocol {

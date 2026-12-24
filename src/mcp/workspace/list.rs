@@ -16,7 +16,7 @@ use crate::{
 
 /// What to narrow the list to.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
-pub(in crate::mcp) struct ListInput {
+pub(super) struct ListInput {
     /// Only this workspace: its name exactly as shown by list, or its id.
     workspace: Option<String>,
     /// Only this tab of the workspace: its name exactly as shown by list, or
@@ -24,7 +24,7 @@ pub(in crate::mcp) struct ListInput {
     tab: Option<String>,
 }
 
-pub(in crate::mcp) async fn list(herdr: ToolHerdr, input: ListInput) -> Result<String, ToolError> {
+pub(super) async fn list(herdr: ToolHerdr, input: ListInput) -> Result<String, ToolError> {
     if input.tab.is_some() && input.workspace.is_none() {
         return Err(ToolError::Refused(speech::WHICH_WORKSPACE_FOR_TAB.into()));
     }
