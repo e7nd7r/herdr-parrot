@@ -185,13 +185,13 @@ fn is_tab_or_pane_id(text: &str) -> bool {
     })
 }
 
-/// Herdr counts in base 33 with the digits and the uppercase letters except
-/// `I`, `L` and `O`.
+/// Herdr counts in base 32 with the digits and the uppercase letters except
+/// `I`, `L`, `O` and `U`.
 fn is_id_number(text: &str) -> bool {
     !text.is_empty()
-        && text
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'Z') && !matches!(b, b'I' | b'L' | b'O'))
+        && text.bytes().all(|b| {
+            matches!(b, b'0'..=b'9' | b'A'..=b'Z') && !matches!(b, b'I' | b'L' | b'O' | b'U')
+        })
 }
 
 #[cfg(test)]
@@ -203,13 +203,17 @@ mod tests {
         for id in ["w1", "wA", "wF0", "wZ9"] {
             assert!(is_workspace_id(id), "{id}");
         }
-        for text in ["", "w", "W1", "wa", "wI", "wL", "wO", "wA:t1", "xA", "w 1"] {
+        for text in [
+            "", "w", "W1", "wa", "wI", "wL", "wO", "wU", "wA:t1", "xA", "w 1",
+        ] {
             assert!(!is_workspace_id(text), "{text}");
         }
         for id in ["wA:t1", "wF:p4", "w1:pH", "wA:t10"] {
             assert!(is_tab_or_pane_id(id), "{id}");
         }
-        for text in ["wA", "wA:", "wA:t", "wA:x1", "a:t1", "wA:t1:p1", "wA:th"] {
+        for text in [
+            "wA", "wA:", "wA:t", "wA:x1", "a:t1", "wA:t1:p1", "wA:th", "wU:t1", "wA:pU",
+        ] {
             assert!(!is_tab_or_pane_id(text), "{text}");
         }
     }
