@@ -412,6 +412,21 @@ fn client_address(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
         .map_or(peer, |address: IpAddr| address.to_canonical())
 }
 
+/// [`client_address`], logged so that an operator can see whether the tunnel
+/// passes the real address on. The header itself is the client's to write, so
+/// only its presence is logged.
+fn log_client_address(method: &'static str, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    let address = client_address(peer, headers);
+    tracing::debug!(
+        method,
+        client = %address,
+        %peer,
+        forwarded = headers.contains_key("x-forwarded-for"),
+        "sign-in client address"
+    );
+    address
+}
+
 /// An authorization request that passed every check.
 struct ValidRequest {
     client_name: Option<String>,
@@ -441,7 +456,7 @@ pub(super) async fn show(
     query: Result<Query<Vec<(String, String)>>, QueryRejection>,
 ) -> Response {
     // Before anything else, because an unknown client causes a fetch.
-    let address = client_address(peer, &headers);
+    let address = log_client_address("GET", peer, &headers);
     if !oauth.0.pages.allow(address, Instant::now()) {
         return too_many_requests();
     }
@@ -461,7 +476,7 @@ pub(super) async fn approve(
     form: Result<Form<Vec<(String, String)>>, FormRejection>,
 ) -> Response {
     // Before anything else, so that a flood costs neither fetches nor guesses.
-    let address = client_address(peer, &headers);
+    let address = log_client_address("POST", peer, &headers);
     if !oauth.0.approvals.allow(address, Instant::now()) {
         return too_many_requests();
     }
