@@ -1,5 +1,5 @@
-//! The real binary, from `init` to a tool call over HTTP and Ctrl-C, in front
-//! of a fake Herdr.
+//! The real binary, from `init` to a tool call over HTTP and the signals that
+//! stop it, in front of a fake Herdr.
 
 mod support;
 
@@ -8,7 +8,10 @@ use std::{
     net::SocketAddr,
     os::unix::fs::PermissionsExt,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc::{Receiver, RecvTimeoutError, channel},
+    sync::{
+        Mutex,
+        mpsc::{Receiver, RecvTimeoutError, channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -108,21 +111,30 @@ impl Server {
     }
 
     /// Presses Ctrl-C and returns the exit status and the whole log.
-    fn interrupt(mut self) -> (ExitStatus, String) {
+    fn interrupt(self) -> (ExitStatus, String) {
+        self.signal("-INT");
+        self.ended()
+    }
+
+    fn signal(&self, signal: &str) {
         let pid = self.child.id().to_string();
         assert!(
             Command::new("kill")
-                .args(["-INT", &pid])
+                .args([signal, &pid])
                 .status()
                 .unwrap()
                 .success()
         );
+    }
+
+    /// Waits for the process to end; returns its exit status and the whole log.
+    fn ended(mut self) -> (ExitStatus, String) {
         let mut log = std::mem::take(&mut self.log);
         loop {
             match self.lines.recv_timeout(PATIENCE) {
                 Ok(line) => log += &(line + "\n"),
                 Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => panic!("Ctrl-C did not end serve: {log}"),
+                Err(RecvTimeoutError::Timeout) => panic!("the signal did not end serve: {log}"),
             }
         }
         (self.child.wait().unwrap(), log)
@@ -131,7 +143,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // Already gone after `interrupt`; otherwise a failed test left it running.
+        // Already gone after `ended`; otherwise a failed test left it running.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -227,6 +239,80 @@ async fn a_socket_left_by_a_killed_server_does_not_block_the_next() {
 
     let _server = Server::start(&home, &herdr, None);
     code(&home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_ends_the_server_after_the_request_in_flight() {
+    let (arrived, in_flight) = channel();
+    let (release, released) = channel::<()>();
+    let released = Mutex::new(released);
+    let herdr = FakeHerdr::start(move |request| {
+        if request["method"] == "ping" {
+            arrived.send(()).unwrap();
+            // Tells the runtime that this thread blocks, so that others take
+            // over the tasks queued on it.
+            tokio::task::block_in_place(|| {
+                released.lock().unwrap().recv_timeout(PATIENCE).unwrap();
+            });
+            return Reply::Result(json!({ "type": "pong", "version": "0.7.5", "protocol": 17 }));
+        }
+        Reply::Result(json!({ "type": "agent_list", "agents": [] }))
+    })
+    .unwrap();
+    let home = Home::initialized();
+    let token = home.access_token();
+    let server = Server::start(&home, &herdr, None);
+
+    let stop_mid_request = async {
+        tokio::task::block_in_place(|| in_flight.recv_timeout(PATIENCE)).unwrap();
+        server.signal("-TERM");
+        // Refused connections prove that the server has seen the signal.
+        let sent = Instant::now();
+        while tokio::net::TcpStream::connect(server.addr).await.is_ok() {
+            assert!(sent.elapsed() < PATIENCE, "still accepting connections");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        release.send(()).unwrap();
+    };
+    let request = tokio::spawn({
+        let (addr, bearer) = (server.addr, format!("Bearer {token}"));
+        async move {
+            let headers = [("Host", TUNNEL_HOST), ("Authorization", bearer.as_str())];
+            post_mcp(addr, &headers, &tool_call("parrot_status")).await
+        }
+    });
+    stop_mid_request.await;
+    let response = request.await.unwrap().unwrap();
+    assert_eq!(
+        response.tool_text(),
+        "Herdr 0.7.5 is reachable on protocol 17, with no agents."
+    );
+
+    let (status, log) = server.ended();
+    assert!(status.success(), "{status}: {log}");
+    assert!(!home.file("control.sock").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn long_paths_are_cut_in_the_log() {
+    let (home, herdr) = (Home::initialized(), herdr());
+    let server = Server::start(&home, &herdr, None);
+    let longest = format!("/{}", "a".repeat(199));
+    let too_long = format!("/{}", "b".repeat(5000));
+    // The two places that log a path: behind the host check, and in it.
+    for host in [TUNNEL_HOST, "evil.example"] {
+        for path in [&longest, &too_long] {
+            send(server.addr, "GET", path, &[("Host", host)], "")
+                .await
+                .unwrap();
+        }
+    }
+    let (_, log) = server.interrupt();
+    let whole = |line: &&str| line.contains(&longest) && !line.contains("[cut]");
+    let cut = format!("/{}...[cut]", "b".repeat(199));
+    assert_eq!(log.lines().filter(whole).count(), 2, "{log}");
+    assert_eq!(log.matches(&cut).count(), 2, "{log}");
+    assert!(!log.contains(&"b".repeat(200)), "{log}");
 }
 
 /// What `auth code` prints.

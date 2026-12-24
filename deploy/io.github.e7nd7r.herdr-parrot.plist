@@ -26,6 +26,10 @@
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
+	<!-- Seconds to finish requests in flight before SIGKILL. A tool call may
+	     take 10 by default. -->
+	<key>ExitTimeOut</key>
+	<integer>15</integer>
 	<key>StandardOutPath</key>
 	<string>FILLED_IN/herdr-parrot.log</string>
 	<key>StandardErrorPath</key>

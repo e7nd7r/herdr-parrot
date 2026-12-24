@@ -98,7 +98,7 @@ pub(super) async fn check_host_and_origin(
     // tunnel missing from the configuration looks like a broken tunnel.
     tracing::warn!(
         method = %request.method(),
-        path = request.uri().path(),
+        path = &*super::logged_path(request.uri().path()),
         status = status.as_u16(),
         host = ?request.headers().get(header::HOST),
         "request rejected: unknown host or origin"

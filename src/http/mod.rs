@@ -5,6 +5,7 @@ mod auth;
 mod guard;
 
 use std::{
+    borrow::Cow,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -15,7 +16,10 @@ use axum::{Router, extract::Request, middleware, middleware::Next, response::Res
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+};
 
 use crate::{
     Parrot,
@@ -32,7 +36,11 @@ use crate::{
 };
 use guard::AllowedHosts;
 
-/// Checks the configuration, then serves until Ctrl-C.
+/// Longest request path shown in the log, in characters.
+const MAX_LOGGED_PATH: usize = 200;
+
+/// Checks the configuration, then serves until Ctrl-C or SIGTERM, and finishes
+/// the requests in flight.
 ///
 /// # Errors
 ///
@@ -60,7 +68,7 @@ pub async fn serve(config: ConfigDir) -> anyhow::Result<()> {
     let app = app.into_make_service_with_connect_info::<SocketAddr>();
     // Dropping the losing branch closes and removes the control socket.
     tokio::select! {
-        served = axum::serve(listener, app).with_graceful_shutdown(interrupted()) => served?,
+        served = axum::serve(listener, app).with_graceful_shutdown(told_to_stop()) => served?,
         () = control.run(oauth) => {}
     }
     Ok(())
@@ -114,7 +122,7 @@ pub fn router(
 async fn log_request(request: Request, next: Next) -> Response {
     let started = Instant::now();
     let method = request.method().clone();
-    let path = request.uri().path().to_owned();
+    let path = logged_path(request.uri().path()).into_owned();
     let response = next.run(request).await;
     tracing::info!(
         %method,
@@ -127,11 +135,33 @@ async fn log_request(request: Request, next: Next) -> Response {
     response
 }
 
-async fn interrupted() {
-    if let Err(e) = tokio::signal::ctrl_c().await {
-        // Returning would stop the server; without the handler, Ctrl-C still
-        // ends the process the default way.
-        tracing::error!("cannot listen for Ctrl-C: {e}");
-        std::future::pending::<()>().await;
+/// `path` as the log shows it. Strangers choose it, so without a limit they
+/// could fill the disk with few requests.
+fn logged_path(path: &str) -> Cow<'_, str> {
+    match path.char_indices().nth(MAX_LOGGED_PATH) {
+        Some((end, _)) => format!("{}...[cut]", &path[..end]).into(),
+        None => path.into(),
+    }
+}
+
+/// Ends on Ctrl-C, or on SIGTERM, which is how service managers stop a process.
+async fn told_to_stop() {
+    tokio::select! {
+        () = received(SignalKind::interrupt()) => {}
+        () = received(SignalKind::terminate()) => {}
+    }
+}
+
+async fn received(kind: SignalKind) {
+    match signal(kind) {
+        Ok(mut signals) => {
+            signals.recv().await;
+        }
+        Err(e) => {
+            // Returning would stop the server; without the handler, the signal
+            // still ends the process the default way.
+            tracing::error!("cannot listen for signal {}: {e}", kind.as_raw_value());
+            std::future::pending::<()>().await;
+        }
     }
 }
