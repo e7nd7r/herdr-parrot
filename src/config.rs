@@ -21,7 +21,10 @@ use figment::{
 use reqwest::Url;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::oauth::state::{StateError, StateStore};
+use crate::{
+    mcp::{WorkspacePolicy, expand_home},
+    oauth::state::{StateError, StateStore},
+};
 
 const FOLDER_MODE: u32 = 0o700;
 const SECRET_MODE: u32 = 0o600;
@@ -49,6 +52,17 @@ tool_deadline_secs = 10
 
 # Largest reply accepted from Herdr, in megabytes.
 herdr_max_reply_mb = 8
+
+# Folders where new workspaces, tabs and panes may start; everything in them is
+# allowed too. Each is absolute, or starts with ~ for the home folder.
+workspace_roots = ["~"]
+
+# Folders inside those where nothing may start, nor in anything they hold.
+workspace_denied = ["~/.ssh"]
+
+# Most panes Herdr may hold before Parrot refuses to create another. Each one
+# uses a terminal, and macOS has 511 for all programs together.
+max_panes = 128
 "#;
 
 /// Settings from `config.toml` and `HERDR_PARROT_*`. Holds no secrets.
@@ -67,6 +81,12 @@ pub struct Settings {
     pub tool_deadline_secs: u64,
     /// Largest reply line accepted from Herdr, in megabytes.
     pub herdr_max_reply_mb: u32,
+    /// Folders new workspaces, tabs and panes may start in.
+    pub workspace_roots: Vec<String>,
+    /// Folders inside `workspace_roots` they may not start in.
+    pub workspace_denied: Vec<String>,
+    /// Most panes Herdr may hold before no more are created.
+    pub max_panes: usize,
 }
 
 impl Default for Settings {
@@ -78,6 +98,9 @@ impl Default for Settings {
             oauth_client_hosts: vec!["claude.ai".into(), "claude.com".into()],
             tool_deadline_secs: 10,
             herdr_max_reply_mb: 8,
+            workspace_roots: vec!["~".into()],
+            workspace_denied: vec!["~/.ssh".into()],
+            max_panes: 128,
         }
     }
 }
@@ -119,6 +142,28 @@ impl Settings {
             .ok_or(ConfigError::PublicUrl)
     }
 
+    /// The limits of the tools that create things.
+    ///
+    /// # Errors
+    ///
+    /// When a folder is neither absolute nor in the home folder.
+    pub fn workspace_policy(&self) -> Result<WorkspacePolicy, ConfigError> {
+        let home = std::env::home_dir();
+        let folders = |setting, entries: &[String]| {
+            let expand = |entry: &String| {
+                expand_home(entry, home.as_deref())
+                    .filter(|path| path.is_absolute())
+                    .ok_or_else(|| ConfigError::Folder(setting, entry.clone()))
+            };
+            entries.iter().map(expand).collect::<Result<Vec<_>, _>>()
+        };
+        Ok(WorkspacePolicy {
+            roots: folders("workspace_roots", &self.workspace_roots)?,
+            denied: folders("workspace_denied", &self.workspace_denied)?,
+            max_panes: self.max_panes,
+        })
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         if !self.listen.ip().is_loopback() {
             return Err(ConfigError::NotLoopback(self.listen));
@@ -130,6 +175,11 @@ impl Settings {
         if self.herdr_max_reply_mb == 0 {
             return Err(ConfigError::ZeroLimit("herdr_max_reply_mb"));
         }
+        if self.max_panes == 0 {
+            return Err(ConfigError::ZeroLimit("max_panes"));
+        }
+        // A folder that means nothing would leave a denied one open.
+        self.workspace_policy()?;
         check_hostnames("oauth_client_hosts", &self.oauth_client_hosts)?;
         self.public_hosts().map(drop)
     }
@@ -177,6 +227,9 @@ pub enum ConfigError {
     /// An entry of a list of hosts is not a plain hostname.
     #[error("{0} must hold plain hostnames without scheme, port or path, not {1:?}")]
     Hostname(&'static str, String),
+    /// An entry of a list of folders is not a folder Parrot can find.
+    #[error("{0} must hold absolute folders or ones starting with ~/, not {1:?}")]
+    Folder(&'static str, String),
     /// `config.toml` or a `HERDR_PARROT_*` variable has a bad value.
     #[error("invalid settings: {0}")]
     Settings(Box<figment::Error>),

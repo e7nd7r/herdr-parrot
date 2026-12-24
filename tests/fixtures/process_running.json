@@ -1,0 +1,21 @@
+{
+ "type": "pane_process_info",
+ "process_info": {
+  "pane_id": "w8:p1",
+  "shell_pid": 1001,
+  "foreground_process_group_id": 1002,
+  "foreground_processes": [
+   {
+    "pid": 1002,
+    "name": "sleep",
+    "argv0": "sleep",
+    "argv": [
+     "sleep",
+     "100"
+    ],
+    "cmdline": "sleep 100",
+    "cwd": "/Users/polly/repos/blog"
+   }
+  ]
+ }
+}

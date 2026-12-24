@@ -1,82 +1,45 @@
 //! `create`: a new workspace, tab or pane.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize, de::IgnoredAny};
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::json;
 
 use super::{
-    folder,
+    create_request::{CreateInput, CreateRequest, NewPane, NewTab, NewWorkspace, Place},
+    folder::{self, Folder, GivenFolder},
+    policy::WorkspacePolicy,
     shared::{
-        Kind, free_pane_label, free_tab_label, free_workspace_label, needed, pane_name,
-        which_workspace, workspace_name,
+        Names, free_among_panes, free_among_tabs, free_among_workspaces, pane_name, refuse_if,
     },
 };
 use crate::{
     herdr::{HerdrError, Pane, Snapshot, Workspace},
-    mcp::{ToolError, ToolHerdr, resolve},
-    names, speech,
+    mcp::{Done, Tool, ToolError, ToolHerdr, resolve},
+    speech::{self, Made, Unnamed},
 };
 
-/// Longer than the four Herdr calls of a new workspace can take together:
-/// running out of time after the first command would lose what was made.
-pub(super) const DEADLINE: Duration = Duration::from_secs(15);
-
-/// What to create, and where.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub(super) struct CreateInput {
-    /// What to create.
-    #[schemars(required)]
-    kind: Option<Kind>,
-    /// Its name: lowercase letters, digits, hyphens and underscores, starting
-    /// with a letter, at most 32 characters.
-    #[schemars(required)]
-    name: Option<String>,
-    /// The workspace to create it in: its name exactly as shown by list, or its
-    /// id. Needed for a tab or pane.
-    workspace: Option<String>,
-    /// The folder it starts in: absolute, or starting with ~. Needed for a
-    /// workspace; a tab or pane starts in its workspace's folder by default.
-    path: Option<String>,
-    /// For a tab: the name of its first pane. The tab's own name by default.
-    pane_name: Option<String>,
-    /// For a pane: whether "in" is a tab or a pane.
-    in_kind: Option<Place>,
-    /// For a pane: the pane to split, or the tab whose last pane to split. Its
-    /// name exactly as shown by list, or its id.
-    r#in: Option<String>,
-    /// For a pane: which side of the split pane it goes on. Right by default.
-    direction: Option<Direction>,
-    /// For a pane: its share of the split, from 0.1 to 0.9; 0.3 makes a small
-    /// pane.
-    ratio: Option<f64>,
+pub(super) struct Create {
+    pub(super) input: CreateInput,
+    pub(super) policy: Arc<WorkspacePolicy>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(inline)]
-enum Place {
-    Tab,
-    Pane,
-}
+impl Tool for Create {
+    const NAME: &'static str = "create";
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(inline)]
-enum Direction {
-    #[default]
-    Right,
-    Down,
-}
+    /// Longer than the four Herdr calls of a new workspace can take together:
+    /// running out of time after the first command would lose what was made.
+    fn deadline(&self, _usual: Duration) -> Duration {
+        Duration::from_secs(15)
+    }
 
-pub(super) async fn create(herdr: ToolHerdr, input: CreateInput) -> Result<String, ToolError> {
-    let kind = needed(input.kind, "kind")?;
-    let name = needed(input.name.as_deref(), "name")?;
-    match kind {
-        Kind::Workspace => workspace(&herdr, name, input.path.as_deref()).await,
-        Kind::Tab => tab(&herdr, name, &input).await,
-        Kind::Pane => pane(&herdr, name, &input).await,
+    async fn run(self, herdr: ToolHerdr) -> Result<Done, ToolError> {
+        let policy = &self.policy;
+        match CreateRequest::parse(&self.input)? {
+            CreateRequest::Workspace(new) => workspace(&herdr, policy, &new).await,
+            CreateRequest::Tab(new) => tab(&herdr, policy, &new).await,
+            CreateRequest::Pane(new) => pane(&herdr, policy, &new).await,
+        }
     }
 }
 
@@ -90,159 +53,145 @@ struct PaneId {
     pane_id: String,
 }
 
-async fn workspace(herdr: &ToolHerdr, name: &str, path: Option<&str>) -> Result<String, ToolError> {
+async fn workspace(
+    herdr: &ToolHerdr,
+    policy: &WorkspacePolicy,
+    new: &NewWorkspace,
+) -> Result<Done, ToolError> {
     #[derive(Deserialize)]
     struct Created {
         tab: TabId,
         root_pane: PaneId,
     }
 
-    names::validate_workspace(name)?;
-    let path = path.ok_or_else(|| ToolError::Refused(speech::WHICH_FOLDER.into()))?;
-    let cwd = folder::given(path).await?;
-    free_workspace_label(&herdr.snapshot().await?, name, None)?;
+    let snapshot = herdr.snapshot().await?;
+    room_for_a_pane(&snapshot, policy)?;
+    free_among_workspaces(&snapshot, new, None)?;
+    let cwd = new.folder.check(policy).await?;
 
-    let params = json!({ "cwd": cwd, "label": name, "focus": false });
+    let params = json!({ "cwd": cwd, "label": new.name(), "focus": false });
     let Created { tab, root_pane } = herdr.command("workspace.create", params).await?;
     // Alone in the new workspace, so nothing there can have the name already.
     let mut naming = Naming::default();
-    naming.tab(herdr, &tab.tab_id, name).await;
+    naming.tab(herdr, &tab, new).await;
     naming
-        .pane(herdr, &root_pane.pane_id, name, "its first pane")
+        .pane(herdr, &root_pane, new, speech::FIRST_PANE)
         .await;
-    Ok(naming.outcome(
-        &format!("Created workspace {name}."),
-        &format!("workspace {name}"),
-    ))
+    if naming.0.is_empty() {
+        return Ok(speech::created(&Made::Workspace { name: new.name() }).into());
+    }
+    Ok(naming.partial(&speech::made_workspace(new.name())))
 }
 
-async fn tab(herdr: &ToolHerdr, name: &str, input: &CreateInput) -> Result<String, ToolError> {
+async fn tab(herdr: &ToolHerdr, policy: &WorkspacePolicy, new: &NewTab) -> Result<Done, ToolError> {
     #[derive(Deserialize)]
     struct Created {
         root_pane: PaneId,
     }
 
-    let workspace = which_workspace(input.workspace.as_deref())?;
-    names::validate(name)?;
-    if let Some(pane_name) = &input.pane_name {
-        names::validate(pane_name)?;
-    }
-    let given = given_folder(input).await?;
-
     let snapshot = herdr.snapshot().await?;
-    let workspace = resolve::workspace(&snapshot, workspace)?;
-    free_tab_label(&snapshot, workspace, name, None)?;
-    let pane_label_free = free_pane_label(
-        &snapshot,
-        workspace,
-        input.pane_name.as_deref().unwrap_or(name),
-        None,
-    );
-    let pane_name = match &input.pane_name {
-        Some(pane_name) => {
-            pane_label_free?;
-            Some(pane_name.as_str())
-        }
+    let workspace = resolve::workspace(&snapshot, &new.workspace)?;
+    room_for_a_pane(&snapshot, policy)?;
+    free_among_tabs(&snapshot, workspace, new, None)?;
+    let pane_name_free = free_among_panes(&snapshot, workspace, &new.first_pane, None);
+    let pane_name_free = if new.first_pane.asked_for {
+        pane_name_free.map(|()| true)?
+    } else {
         // The user never said this name, so its being taken is no reason to
         // refuse the tab.
-        None => pane_label_free.is_ok().then_some(name),
+        pane_name_free.is_ok()
     };
-    let cwd = folder_or_default(given, &snapshot, workspace)?;
+    let cwd = folder(new.folder.as_ref(), &snapshot, workspace, policy).await?;
 
     let params = json!({
-        "workspace_id": workspace.id, "cwd": cwd, "label": name, "focus": false
+        "workspace_id": workspace.id, "cwd": cwd, "label": new.name(), "focus": false
     });
     let Created { root_pane } = herdr.command("tab.create", params).await?;
-    let made = format!("tab {name} in {}", workspace_name(workspace));
-    let Some(pane_name) = pane_name else {
-        return Ok(format!(
-            "Created {made}. Its first pane is unlabeled, because {name} is taken in {}.",
-            workspace_name(workspace)
-        ));
-    };
+    if !pane_name_free {
+        return Ok(speech::created_with_unlabeled_pane(new.name(), workspace).into());
+    }
     let mut naming = Naming::default();
     naming
-        .pane(herdr, &root_pane.pane_id, pane_name, "its first pane")
+        .pane(herdr, &root_pane, &new.first_pane, speech::FIRST_PANE)
         .await;
-    Ok(naming.outcome(&format!("Created {made}."), &made))
+    let name = new.name();
+    if naming.0.is_empty() {
+        return Ok(speech::created(&Made::Tab { name, workspace }).into());
+    }
+    Ok(naming.partial(&speech::made_tab(name, workspace)))
 }
 
-async fn pane(herdr: &ToolHerdr, name: &str, input: &CreateInput) -> Result<String, ToolError> {
+async fn pane(
+    herdr: &ToolHerdr,
+    policy: &WorkspacePolicy,
+    new: &NewPane,
+) -> Result<Done, ToolError> {
     #[derive(Deserialize)]
     struct Created {
         pane: PaneId,
     }
 
-    let workspace = which_workspace(input.workspace.as_deref())?;
-    let (Some(place), Some(reference)) = (input.in_kind, input.r#in.as_deref()) else {
-        return Err(ToolError::Refused(speech::NEXT_TO_WHAT.into()));
-    };
-    names::validate(name)?;
-    if input.ratio.is_some_and(|r| !(0.1..=0.9).contains(&r)) {
-        return Err(ToolError::Refused(speech::BAD_RATIO.into()));
-    }
-    let given = given_folder(input).await?;
-
     let snapshot = herdr.snapshot().await?;
-    let workspace = resolve::workspace(&snapshot, workspace)?;
-    let target = pane_to_split(&snapshot, workspace, place, reference)?;
-    free_pane_label(&snapshot, workspace, name, None)?;
-    let cwd = folder_or_default(given, &snapshot, workspace)?;
+    let workspace = resolve::workspace(&snapshot, &new.workspace)?;
+    let target = pane_to_split(&snapshot, workspace, new)?;
+    room_for_a_pane(&snapshot, policy)?;
+    free_among_panes(&snapshot, workspace, new, None)?;
+    let cwd = folder(new.folder.as_ref(), &snapshot, workspace, policy).await?;
 
     let mut params = json!({
         "target_pane_id": target.id,
-        "direction": input.direction.unwrap_or_default(),
+        "direction": new.direction,
         "cwd": cwd,
         "focus": false,
     });
-    if let Some(ratio) = input.ratio {
-        // Herdr's ratio is the share kept by the pane that is split.
-        params["ratio"] = json!(1.0 - ratio);
+    if let Some(ratio) = new.ratio_kept() {
+        params["ratio"] = json!(ratio);
     }
     let Created { pane } = herdr.command("pane.split", params).await?;
+    let name = new.name();
     let mut naming = Naming::default();
-    naming
-        .pane(herdr, &pane.pane_id, name, &format!("it {name}"))
-        .await;
-    let neighbour = target
-        .label()
-        .map_or_else(|| pane_name(&snapshot, target), str::to_owned);
-    Ok(naming.outcome(
-        &format!("Created pane {name} in {}.", workspace_name(workspace)),
-        &format!("the pane next to {neighbour}"),
-    ))
+    naming.pane(herdr, &pane, new, &speech::itself(name)).await;
+    if naming.0.is_empty() {
+        return Ok(speech::created(&Made::Pane { name, workspace }).into());
+    }
+    // Without its name, the new pane is found by the one next to it.
+    let neighbour = pane_name(herdr, &snapshot, workspace, target).await;
+    Ok(naming.partial(&speech::pane_next_to(target.label(), &neighbour)))
 }
 
-/// The pane `reference` means; for a tab, its last one.
+/// The pane to split: the one meant, or the last one of the tab meant.
 fn pane_to_split<'a>(
     snapshot: &'a Snapshot,
     workspace: &'a Workspace,
-    place: Place,
-    reference: &str,
+    new: &NewPane,
 ) -> Result<&'a Pane, ToolError> {
-    match place {
-        Place::Pane => Ok(resolve::pane(snapshot, workspace, reference)?),
+    match new.place {
+        Place::Pane => Ok(resolve::pane(snapshot, workspace, &new.next_to)?),
         Place::Tab => {
-            let tab = resolve::tab(snapshot, workspace, reference)?;
+            let tab = resolve::tab(snapshot, workspace, &new.next_to)?;
             let last = snapshot.panes_of(tab).last();
-            Ok(last.ok_or_else(|| HerdrError::Malformed("a tab without panes".into()))?)
+            last.ok_or_else(|| ToolError::Refused(speech::nothing_to_split(tab)))
         }
     }
 }
 
-async fn given_folder(input: &CreateInput) -> Result<Option<String>, ToolError> {
-    match &input.path {
-        Some(path) => Ok(Some(folder::given(path).await?)),
-        None => Ok(None),
-    }
+/// Every pane uses a terminal, of which the system has a fixed number for all
+/// programs. Without a limit, one looping client could take them all.
+fn room_for_a_pane(snapshot: &Snapshot, policy: &WorkspacePolicy) -> Result<(), ToolError> {
+    let panes = snapshot.panes.len();
+    refuse_if(panes >= policy.max_panes, || speech::too_many_panes(panes))
 }
 
-fn folder_or_default(
-    given: Option<String>,
+async fn folder(
+    given: Option<&GivenFolder>,
     snapshot: &Snapshot,
     workspace: &Workspace,
-) -> Result<String, ToolError> {
-    given.map_or_else(|| folder::of_workspace(snapshot, workspace), Ok)
+    policy: &WorkspacePolicy,
+) -> Result<Folder, ToolError> {
+    match given {
+        Some(given) => given.check(policy).await,
+        None => folder::of_workspace(snapshot, workspace, policy).await,
+    }
 }
 
 /// The names given to something after it was made.
@@ -250,49 +199,58 @@ fn folder_or_default(
 /// A failure here must not fail the tool: the thing exists, and the assistant
 /// would try again and make a second one.
 #[derive(Default)]
-struct Naming {
-    refused: Vec<String>,
-    unconfirmed: Vec<String>,
-}
+struct Naming(Unnamed);
 
 impl Naming {
-    async fn tab(&mut self, herdr: &ToolHerdr, id: &str, label: &str) {
-        let params = json!({ "tab_id": id, "label": label });
-        let result = herdr.command("tab.rename", params).await;
-        self.record(result, "its first tab");
+    async fn tab(&mut self, herdr: &ToolHerdr, tab: &TabId, new: &impl Names) {
+        let params = json!({ "tab_id": tab.tab_id, "label": new.name() });
+        self.send(
+            herdr,
+            "tab.rename",
+            params,
+            &tab.tab_id,
+            new,
+            speech::FIRST_TAB,
+        )
+        .await;
     }
 
-    async fn pane(&mut self, herdr: &ToolHerdr, id: &str, label: &str, what: &str) {
-        let params = json!({ "pane_id": id, "label": label });
-        let result = herdr.command("pane.rename", params).await;
-        self.record(result, what);
+    async fn pane(&mut self, herdr: &ToolHerdr, pane: &PaneId, new: &impl Names, what: &str) {
+        let params = json!({ "pane_id": pane.pane_id, "label": new.name() });
+        self.send(herdr, "pane.rename", params, &pane.pane_id, new, what)
+            .await;
     }
 
-    fn record(&mut self, result: Result<IgnoredAny, HerdrError>, what: &str) {
-        if let Err(error) = result {
-            tracing::warn!(%error, "naming something just created failed");
-            if error.is_definite() {
-                self.refused.push(what.to_owned());
-            } else {
-                self.unconfirmed.push(what.to_owned());
-            }
-        }
+    async fn send(
+        &mut self,
+        herdr: &ToolHerdr,
+        method: &str,
+        params: serde_json::Value,
+        id: &str,
+        new: &impl Names,
+        what: &str,
+    ) {
+        let Err(error) = herdr.command::<_, IgnoredAny>(method, params).await else {
+            return;
+        };
+        let label = new.name();
+        tracing::warn!(
+            method,
+            id,
+            label,
+            what,
+            %error,
+            "naming something just created failed; it was kept"
+        );
+        let cause = match error {
+            HerdrError::NotRunning => &mut self.0.unreachable,
+            error if error.is_definite() => &mut self.0.refused,
+            _ => &mut self.0.unconfirmed,
+        };
+        cause.push(what.to_owned());
     }
 
-    /// `created` when every name was given, else what is there and what is not.
-    fn outcome(self, created: &str, made: &str) -> String {
-        let refused = self.refused.join(" or ");
-        let unconfirmed = self.unconfirmed.join(" and ");
-        match (refused.as_str(), unconfirmed.as_str()) {
-            ("", "") => created.to_owned(),
-            (_, "") => format!("I made {made}, but couldn't name {refused}."),
-            ("", _) => format!(
-                "I made {made}; naming {unconfirmed} was sent, but I don't have a confirmation yet."
-            ),
-            _ => format!(
-                "I made {made}, but couldn't name {refused}; naming {unconfirmed} was sent, but I \
-                 don't have a confirmation yet."
-            ),
-        }
+    fn partial(&self, made: &str) -> Done {
+        Done::Partial(speech::made_but_unnamed(made, &self.0))
     }
 }

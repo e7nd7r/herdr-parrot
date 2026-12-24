@@ -1,59 +1,14 @@
-//! The tools that organize Herdr, driven by a real MCP client against a stub
-//! Herdr.
+//! `list`, driven by a real MCP client against a stub Herdr.
 
+mod common;
 mod support;
 
 use std::time::Duration;
 
+use common::{Stub, assert_answers_within_its_deadline, assert_says};
 use herdr_parrot::{Parrot, herdr::HerdrClient};
-use rmcp::{
-    ServiceExt,
-    model::{CallToolRequestParams, CallToolResult},
-};
-use serde_json::{Value, json};
-use support::fake_herdr::{FakeHerdr, Reply};
-
-/// A Herdr whose snapshot is the one recorded from Herdr 0.7.5.
-fn recorded_herdr() -> FakeHerdr {
-    let snapshot: Value = serde_json::from_str(include_str!("fixtures/snapshot.json")).unwrap();
-    herdr_with(snapshot)
-}
-
-fn herdr_with(snapshot: Value) -> FakeHerdr {
-    FakeHerdr::start(move |request| match request["method"].as_str() {
-        Some("session.snapshot") => Reply::Result(snapshot.clone()),
-        _ => Reply::Error {
-            code: "invalid_request",
-            message: "unexpected method",
-        },
-    })
-    .unwrap()
-}
-
-/// Calls one tool on a fresh connection.
-async fn call(herdr: &FakeHerdr, tool: &'static str, arguments: Value) -> CallToolResult {
-    let parrot = Parrot::new(HerdrClient::new(herdr.socket()), Duration::from_secs(5));
-    let (server_io, client_io) = tokio::io::duplex(4096);
-    let server =
-        tokio::spawn(async move { anyhow::Ok(parrot.serve(server_io).await?.waiting().await?) });
-    let client = ().serve(client_io).await.unwrap();
-    let Value::Object(arguments) = arguments else {
-        panic!("arguments must be an object: {arguments}");
-    };
-    let result = client
-        .call_tool(CallToolRequestParams::new(tool).with_arguments(arguments))
-        .await
-        .unwrap();
-    client.cancel().await.unwrap();
-    server.await.unwrap().unwrap();
-    result
-}
-
-fn assert_says(result: &CallToolResult, text: &str, is_error: bool) {
-    assert_eq!(result.content.len(), 1, "{result:?}");
-    assert_eq!(result.content[0].as_text().unwrap().text, text);
-    assert_eq!(result.is_error, Some(is_error), "{result:?}");
-}
+use rmcp::{ServiceExt, model::CallToolRequestParams};
+use serde_json::json;
 
 const PERGAMINI: &str = "\
 workspace pergamini (id w1)
@@ -95,27 +50,27 @@ unlabeled workspace (id w7)
 
 #[tokio::test]
 async fn list_shows_everything_open_in_herdr() {
-    let herdr = recorded_herdr();
+    let stub = Stub::willing();
     let everything = format!("{PERGAMINI}{THE_REST}");
-    assert_says(&call(&herdr, "list", json!({})).await, &everything, false);
+    assert_says(&stub.call("list", json!({})).await, &everything, false);
 }
 
 #[tokio::test]
 async fn list_narrows_to_one_workspace() {
-    let herdr = recorded_herdr();
+    let stub = Stub::willing();
     for workspace in ["pergamini", "w1"] {
-        let result = call(&herdr, "list", json!({ "workspace": workspace })).await;
+        let result = stub.call("list", json!({ "workspace": workspace })).await;
         assert_says(&result, PERGAMINI, false);
     }
 }
 
 #[tokio::test]
 async fn list_narrows_to_one_tab() {
-    let herdr = recorded_herdr();
+    let stub = Stub::willing();
     for tab in ["tests", "w1:t4"] {
         let arguments = json!({ "workspace": "pergamini", "tab": tab });
         assert_says(
-            &call(&herdr, "list", arguments).await,
+            &stub.call("list", arguments).await,
             "workspace pergamini (id w1)\n  \
                tab tests (id w1:t4)\n    \
                  unlabeled pane (id w1:p6): claude agent runner, idle\n    \
@@ -127,24 +82,24 @@ async fn list_narrows_to_one_tab() {
 
 #[tokio::test]
 async fn list_refuses_a_tab_without_its_workspace_before_asking_herdr() {
-    let herdr = recorded_herdr();
-    let result = call(&herdr, "list", json!({ "tab": "tests" })).await;
+    let stub = Stub::willing();
+    let result = stub.call("list", json!({ "tab": "tests" })).await;
     assert_says(&result, "Which workspace is that tab in?", true);
-    assert!(herdr.methods().is_empty());
+    assert!(stub.herdr.methods().is_empty());
 }
 
 #[tokio::test]
 async fn list_answers_a_miss_or_a_collision_with_the_choices() {
-    let herdr = recorded_herdr();
+    let stub = Stub::willing();
     let miss = json!({ "workspace": "pergamini", "tab": "tets" });
     assert_says(
-        &call(&herdr, "list", miss).await,
+        &stub.call("list", miss).await,
         "There's no tab called tets in pergamini. Its tabs: editor (id w1:t1), an unlabeled tab \
          (id w1:t3), and tests (id w1:t4).",
         true,
     );
     assert_says(
-        &call(&herdr, "list", json!({ "workspace": "notes" })).await,
+        &stub.call("list", json!({ "workspace": "notes" })).await,
         "Two workspaces match notes: notes (id w5) and notes (id w6). Call again with the id of \
          the one meant.",
         true,
@@ -153,8 +108,11 @@ async fn list_answers_a_miss_or_a_collision_with_the_choices() {
 
 #[tokio::test]
 async fn every_call_reads_herdr_afresh() {
-    let herdr = recorded_herdr();
-    let parrot = Parrot::new(HerdrClient::new(herdr.socket()), Duration::from_secs(5));
+    let stub = Stub::willing();
+    let parrot = Parrot::new(
+        HerdrClient::new(stub.herdr.socket()),
+        Duration::from_secs(5),
+    );
     let (server_io, client_io) = tokio::io::duplex(4096);
     let server =
         tokio::spawn(async move { anyhow::Ok(parrot.serve(server_io).await?.waiting().await?) });
@@ -167,18 +125,39 @@ async fn every_call_reads_herdr_afresh() {
     }
     client.cancel().await.unwrap();
     server.await.unwrap().unwrap();
-    assert_eq!(herdr.methods(), ["session.snapshot", "session.snapshot"]);
+    assert_eq!(
+        stub.herdr.methods(),
+        ["session.snapshot", "session.snapshot"]
+    );
 }
 
 #[tokio::test]
 async fn list_says_when_nothing_is_open() {
-    let empty = json!({
-        "type": "session_snapshot",
-        "snapshot": { "workspaces": [], "tabs": [], "panes": [], "agents": [] }
-    });
-    assert_says(
-        &call(&herdr_with(empty), "list", json!({})).await,
-        "Herdr has no workspaces.",
-        false,
+    let stub = Stub::with(
+        |s| *s = json!({ "workspaces": [], "tabs": [], "panes": [], "agents": [] }),
+        [],
     );
+    let result = stub.call("list", json!({})).await;
+    assert_says(&result, "Herdr has no workspaces.", false);
+}
+
+#[tokio::test]
+async fn a_filter_that_is_not_text_is_refused_in_words() {
+    let stub = Stub::willing();
+    for (arguments, text) in [
+        (json!({ "workspace": 1 }), "The workspace has to be text."),
+        (
+            json!({ "workspace": "pergamini", "tab": 2 }),
+            "The tab has to be text.",
+        ),
+    ] {
+        stub.assert_refuses("list", arguments, text).await;
+    }
+    assert!(stub.herdr.methods().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_answers_within_its_deadline_however_slow_herdr_is() {
+    let arguments = json!({ "workspace": "pergamini" });
+    assert_answers_within_its_deadline("list", |_| arguments, PERGAMINI).await;
 }

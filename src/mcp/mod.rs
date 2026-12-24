@@ -16,8 +16,9 @@ use rmcp::{
 
 use crate::herdr::HerdrClient;
 
-pub use tool::{ToolError, ToolHerdr, ToolRunner};
+pub use tool::{Done, Tool, ToolError, ToolHerdr, ToolRunner};
 pub use workspace::WorkspacePolicy;
+pub(crate) use workspace::expand_home;
 
 /// Sent to every client when it connects.
 const INSTRUCTIONS: &str = "\
@@ -32,7 +33,6 @@ Never rename an agent without asking.";
 #[derive(Debug, Clone)]
 pub struct Parrot {
     tools: ToolRunner,
-    #[expect(dead_code, reason = "read by the workspace tools once they check folders and the pane cap")]
     policy: Arc<WorkspacePolicy>,
     tool_router: ToolRouter<Self>,
 }

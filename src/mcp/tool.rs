@@ -14,7 +14,7 @@ use tokio::time::timeout;
 
 use super::resolve::Unresolved;
 use crate::{
-    herdr::{HerdrClient, HerdrError, HerdrInfo, Snapshot},
+    herdr::{HerdrClient, HerdrError, HerdrInfo, ProcessInfo, Snapshot},
     names::NameError,
     speech,
 };
@@ -46,11 +46,42 @@ impl From<NameError> for ToolError {
     }
 }
 
+/// What a tool that succeeded has to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Done {
+    /// Everything that was asked for was done.
+    Full(String),
+    /// Something was made or changed, but not all of it. A success to the
+    /// client, which must not try again; the log tells it apart.
+    Partial(String),
+}
+
+impl From<String> for Done {
+    fn from(sentence: String) -> Self {
+        Self::Full(sentence)
+    }
+}
+
+/// One call of one tool, with its inputs.
+pub trait Tool: Send {
+    /// The name in the log.
+    const NAME: &'static str;
+
+    /// Longest this call may take. `usual` is the configured limit; a tool
+    /// overrides this when its Herdr calls can add up to more, because running
+    /// out of time after a command loses what the command did.
+    fn deadline(&self, usual: Duration) -> Duration {
+        usual
+    }
+
+    /// Does the work.
+    fn run(self, herdr: ToolHerdr) -> impl Future<Output = Result<Done, ToolError>> + Send;
+}
+
 /// Runs tools against one Herdr.
 ///
-/// A handler keeps this instead of a [`HerdrClient`], so [`run`](Self::run) and
-/// [`run_with_deadline`](Self::run_with_deadline) are the only ways its tools
-/// can reach Herdr.
+/// A handler keeps this instead of a [`HerdrClient`], so [`run`](Self::run) is
+/// the only way its tools can reach Herdr.
 #[derive(Debug, Clone)]
 pub struct ToolRunner {
     herdr: HerdrClient,
@@ -103,6 +134,15 @@ impl ToolHerdr {
         self.client.snapshot().await
     }
 
+    /// Asks Herdr what runs in the pane with this id.
+    ///
+    /// # Errors
+    ///
+    /// As for [`HerdrClient::call`].
+    pub async fn process_info(&self, pane_id: &str) -> Result<ProcessInfo, HerdrError> {
+        self.client.process_info(pane_id).await
+    }
+
     /// Sends a read-only request; see [`HerdrClient::call`].
     ///
     /// Use [`command`](Self::command) for a request that changes something.
@@ -137,38 +177,19 @@ impl ToolHerdr {
 }
 
 impl ToolRunner {
-    /// Runs tools against `herdr`, each within `deadline`.
+    /// Runs tools against `herdr`, each within `deadline` unless it has its own.
     #[must_use]
     pub fn new(herdr: HerdrClient, deadline: Duration) -> Self {
         Self { herdr, deadline }
     }
 
-    /// Runs one tool within the usual deadline, logs its outcome and words the
-    /// result.
+    /// Runs one tool within its deadline, logs its outcome and words the result.
     ///
     /// Once a command may have reached Herdr, an unknown outcome is reported as
     /// unconfirmed instead of failed, so that nobody retries and does it twice.
-    pub async fn run<F>(
-        &self,
-        name: &'static str,
-        body: impl FnOnce(ToolHerdr) -> F,
-    ) -> CallToolResult
-    where
-        F: Future<Output = Result<String, ToolError>>,
-    {
-        self.run_with_deadline(name, self.deadline, body).await
-    }
-
-    /// As [`run`](Self::run), within this tool's own `deadline`.
-    pub async fn run_with_deadline<F>(
-        &self,
-        name: &'static str,
-        deadline: Duration,
-        body: impl FnOnce(ToolHerdr) -> F,
-    ) -> CallToolResult
-    where
-        F: Future<Output = Result<String, ToolError>>,
-    {
+    pub async fn run<T: Tool>(&self, tool: T) -> CallToolResult {
+        let name = T::NAME;
+        let deadline = tool.deadline(self.deadline);
         let started = Instant::now();
         // New for every run, so one tool's command never colours another's outcome.
         let command_started = Arc::new(AtomicBool::new(false));
@@ -176,7 +197,7 @@ impl ToolRunner {
             client: self.herdr.clone(),
             command_started: Arc::clone(&command_started),
         };
-        let result = timeout(deadline, body(herdr)).await;
+        let result = timeout(deadline, tool.run(herdr)).await;
         let command_started = command_started.load(Ordering::Relaxed);
 
         let say = |sentence: &str| vec![ContentBlock::text(sentence)];
@@ -185,7 +206,8 @@ impl ToolRunner {
             ("unconfirmed", result)
         };
         let (outcome, reply) = match result {
-            Ok(Ok(sentence)) => ("ok", CallToolResult::success(say(&sentence))),
+            Ok(Ok(Done::Full(sentence))) => ("ok", CallToolResult::success(say(&sentence))),
+            Ok(Ok(Done::Partial(sentence))) => ("partial", CallToolResult::success(say(&sentence))),
             Ok(Err(ToolError::Refused(sentence))) => {
                 ("refused", CallToolResult::error(say(&sentence)))
             }

@@ -100,14 +100,18 @@ pub async fn serve(config: ConfigDir) -> anyhow::Result<()> {
 ///
 /// # Errors
 ///
-/// When a configured public host is not a hostname.
+/// When a configured public host is not a hostname, or a folder not a folder.
 pub fn router(
     oauth: OAuth,
     settings: &Settings,
     herdr: HerdrClient,
 ) -> Result<Router, ConfigError> {
     let allowed = AllowedHosts::new(settings.public_hosts()?);
-    let parrot = Parrot::new(herdr, Duration::from_secs(settings.tool_deadline_secs));
+    let parrot = Parrot::with_policy(
+        herdr,
+        Duration::from_secs(settings.tool_deadline_secs),
+        settings.workspace_policy()?,
+    );
 
     // Without sessions a restart never strands a client. The host list repeats
     // the guard's as a second line of defence.

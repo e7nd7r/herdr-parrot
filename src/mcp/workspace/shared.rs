@@ -1,13 +1,13 @@
 //! What the tools that change something have in common: the kinds they accept,
-//! the checks they make before sending anything, and how they name things.
+//! the checks they make before sending anything, and how a pane is called.
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::{
-    herdr::{Agent, Pane, Snapshot, Tab, Workspace},
-    mcp::ToolError,
-    speech,
+    herdr::{Agent, Pane, Snapshot, Workspace},
+    mcp::{ToolError, ToolHerdr},
+    speech::{self, PaneName, Thing},
 };
 
 /// The kinds that can be created and renamed.
@@ -20,92 +20,97 @@ pub(super) enum Kind {
     Pane,
 }
 
-/// An input the tool cannot do without. The schema requires it or says when it
-/// is needed; a call that leaves it out anyway is answered in words, because a
-/// protocol error looks like a broken server.
-pub(super) fn needed<T>(input: Option<T>, name: &str) -> Result<T, ToolError> {
-    input.ok_or_else(|| ToolError::Refused(format!("I need the {name} for that.")))
+/// Something that was checked and gives a name to a workspace, tab or pane.
+///
+/// Whatever sends a label takes one of these instead of text, so a label that
+/// was never checked cannot reach Herdr.
+pub(super) trait Names {
+    /// The checked name.
+    fn name(&self) -> &str;
 }
 
-/// As [`needed`], for the workspace to act in. There is no fallback to the
-/// focused one: the user may not be able to see which one that is.
-pub(super) fn which_workspace(input: Option<&str>) -> Result<&str, ToolError> {
-    input.ok_or_else(|| ToolError::Refused(speech::WHICH_WORKSPACE.into()))
-}
-
-/// Refuses a workspace label that another workspace has. `renamed` is the id of
-/// the workspace being renamed, which cannot clash with itself.
-pub(super) fn free_workspace_label(
+/// Refuses a name that another workspace has. `renamed` is the id of the
+/// workspace being renamed, which cannot clash with itself.
+pub(super) fn free_among_workspaces(
     snapshot: &Snapshot,
-    label: &str,
+    new: &impl Names,
     renamed: Option<&str>,
 ) -> Result<(), ToolError> {
-    let taken = snapshot
+    let mut others = snapshot
         .workspaces
         .iter()
-        .any(|w| w.label() == Some(label) && Some(w.id.as_str()) != renamed);
+        .filter(|w| Some(w.id.as_str()) != renamed);
+    let taken = others.any(|w| w.label() == Some(new.name()));
     refuse_if(taken, || {
-        format!("There's already a workspace called {label}.")
+        speech::name_taken(Thing::Workspace, new.name(), None)
     })
 }
 
-/// As [`free_workspace_label`], for a tab among the tabs of `workspace`.
-pub(super) fn free_tab_label(
+/// As [`free_among_workspaces`], for a tab among the tabs of `workspace`.
+pub(super) fn free_among_tabs(
     snapshot: &Snapshot,
     workspace: &Workspace,
-    label: &str,
+    new: &impl Names,
     renamed: Option<&str>,
 ) -> Result<(), ToolError> {
     let taken = snapshot
         .tabs_of(workspace)
-        .any(|t| t.label() == Some(label) && Some(t.id.as_str()) != renamed);
+        .filter(|t| Some(t.id.as_str()) != renamed)
+        .any(|t| t.label() == Some(new.name()));
     refuse_if(taken, || {
-        let workspace = workspace_name(workspace);
-        format!("There's already a tab called {label} in {workspace}.")
+        speech::name_taken(Thing::Tab, new.name(), Some(workspace))
     })
 }
 
-/// As [`free_workspace_label`], for a pane among all the panes of `workspace`,
+/// As [`free_among_workspaces`], for a pane among all the panes of `workspace`,
 /// whatever their tab.
-pub(super) fn free_pane_label(
+pub(super) fn free_among_panes(
     snapshot: &Snapshot,
     workspace: &Workspace,
-    label: &str,
+    new: &impl Names,
     renamed: Option<&str>,
 ) -> Result<(), ToolError> {
     let taken = snapshot
         .panes_in(workspace)
-        .any(|p| p.label() == Some(label) && Some(p.id.as_str()) != renamed);
+        .filter(|p| Some(p.id.as_str()) != renamed)
+        .any(|p| p.label() == Some(new.name()));
     refuse_if(taken, || {
-        let workspace = workspace_name(workspace);
-        format!("There's already a pane called {label} in {workspace}.")
+        speech::name_taken(Thing::Pane, new.name(), Some(workspace))
     })
 }
 
-fn refuse_if(refuse: bool, sentence: impl FnOnce() -> String) -> Result<(), ToolError> {
+pub(super) fn refuse_if(refuse: bool, sentence: impl FnOnce() -> String) -> Result<(), ToolError> {
     if refuse {
         return Err(ToolError::Refused(sentence()));
     }
     Ok(())
 }
 
-/// `pergamini`. Like the names below it never contains an id, because it is
-/// meant to be read aloud.
-pub(super) fn workspace_name(workspace: &Workspace) -> &str {
-    workspace.label().unwrap_or("an unlabeled workspace")
-}
-
-/// `tab tests`.
-pub(super) fn tab_name(tab: &Tab) -> String {
-    tab.label()
-        .map_or_else(|| "an unlabeled tab".to_owned(), |l| format!("tab {l}"))
-}
-
-/// `pane api`, or `the backend agent's pane` when only its agent has a name.
-pub(super) fn pane_name(snapshot: &Snapshot, pane: &Pane) -> String {
-    match (pane.label(), snapshot.agent_in(pane).and_then(Agent::name)) {
-        (Some(label), _) => format!("pane {label}"),
-        (None, Some(agent)) => format!("the {agent} agent's pane"),
-        (None, None) => "an unlabeled pane".to_owned(),
+/// What to call `pane`. One with neither a label nor a named agent is described
+/// by what runs in it, which takes one more request to Herdr.
+pub(super) async fn pane_name(
+    herdr: &ToolHerdr,
+    snapshot: &Snapshot,
+    workspace: &Workspace,
+    pane: &Pane,
+) -> PaneName {
+    let tab = snapshot.tab(&pane.tab_id);
+    if let Some(label) = pane.label() {
+        return PaneName::labeled(label, tab);
+    }
+    if let Some(agent) = snapshot.agent_in(pane).and_then(Agent::name) {
+        return PaneName::of_agent(agent, tab);
+    }
+    // Only the wording depends on it, so a failure is no reason to stop.
+    let processes = herdr.process_info(&pane.id).await;
+    if let Err(error) = &processes {
+        tracing::debug!(%error, "what runs in the pane is unknown");
+    }
+    if let Some(command) = processes.as_ref().ok().and_then(|p| p.command()) {
+        return PaneName::running(command, tab, workspace);
+    }
+    match pane.cwd.as_deref().filter(|cwd| !cwd.is_empty()) {
+        Some(cwd) => PaneName::in_folder(cwd, std::env::home_dir().as_deref(), tab),
+        None => PaneName::unknown(tab),
     }
 }

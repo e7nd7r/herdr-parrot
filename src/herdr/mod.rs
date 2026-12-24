@@ -4,6 +4,7 @@
 //! opens its own connection.
 
 mod error;
+mod process;
 mod snapshot;
 
 use std::{
@@ -26,13 +27,15 @@ use tokio::{
 };
 
 pub use error::HerdrError;
+pub use process::ProcessInfo;
 pub(crate) use snapshot::is_workspace_id;
 pub use snapshot::{Agent, AgentStatus, Pane, Snapshot, Tab, Workspace, Worktree};
 
 /// The oldest protocol with every method Parrot uses.
 pub const MIN_PROTOCOL: u32 = 17;
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Longest one call may take, unless [`HerdrClient::with_timeout`] changes it.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_MAX_REPLY_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Client for one Herdr socket. Clones share the request counter.
@@ -173,6 +176,24 @@ impl HerdrClient {
         }
         let reply: Reply = self.call("session.snapshot", NoParams {}).await?;
         Ok(reply.snapshot)
+    }
+
+    /// Asks Herdr what runs in the pane with this id.
+    ///
+    /// # Errors
+    ///
+    /// As for [`call`](Self::call).
+    pub async fn process_info(&self, pane_id: &str) -> Result<ProcessInfo, HerdrError> {
+        #[derive(Serialize)]
+        struct Params<'a> {
+            pane_id: &'a str,
+        }
+        #[derive(Deserialize)]
+        struct Reply {
+            process_info: ProcessInfo,
+        }
+        let reply: Reply = self.call("pane.process_info", Params { pane_id }).await?;
+        Ok(reply.process_info)
     }
 
     /// Writes one line and reads one line, newline included.

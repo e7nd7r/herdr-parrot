@@ -1,75 +1,156 @@
 //! Where something new starts.
 //!
 //! Parrot always tells Herdr the folder: left to itself, Herdr may pick the
-//! home folder or a fixed one, depending on its settings.
+//! home folder or a fixed one, depending on its settings, and it opens the home
+//! folder without a word when the one it is given does not exist.
 
-use std::path::{Component, Path};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
+use serde::Serialize;
+
+use super::policy::{WorkspacePolicy, expand_home};
 use crate::{
     herdr::{Snapshot, Workspace},
     mcp::ToolError,
     speech,
 };
 
-/// The folder the user gave, with a leading `~` expanded.
-pub(super) async fn given(path: &str) -> Result<String, ToolError> {
-    let path = expand(path, std::env::home_dir().as_deref());
-    // Parrot and Herdr run in different folders, so a relative path would mean
-    // one thing here and another there.
-    if !Path::new(&path).is_absolute() {
-        return Err(ToolError::Refused(speech::FULL_FOLDER.into()));
+/// The longest path the system accepts, in bytes, with its final NUL.
+const PATH_MAX: usize = if cfg!(target_os = "macos") {
+    1024
+} else {
+    4096
+};
+
+/// A folder the user gave. Its text is fine; nothing was looked up yet.
+#[derive(Debug)]
+pub(super) struct GivenFolder(PathBuf);
+
+impl GivenFolder {
+    pub(super) fn parse(path: &str) -> Result<Self, ToolError> {
+        Self::parse_at_home(path, std::env::home_dir().as_deref())
+            .map_err(|sentence| ToolError::Refused(sentence.into()))
     }
-    let is_folder = tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir());
-    if !is_folder {
-        return Err(ToolError::Refused(missing(Path::new(&path))));
+
+    fn parse_at_home(path: &str, home: Option<&Path>) -> Result<Self, &'static str> {
+        if path.chars().any(char::is_control) {
+            return Err(speech::BAD_PATH_CHARACTERS);
+        }
+        let names_a_user = |rest: &str| !rest.is_empty() && !rest.starts_with('/');
+        if path.strip_prefix('~').is_some_and(names_a_user) {
+            return Err(speech::ONLY_OWN_HOME);
+        }
+        // Parrot and Herdr run in different folders, so a relative path would
+        // mean one thing here and another there.
+        let path = expand_home(path, home)
+            .filter(|path| path.is_absolute())
+            .ok_or(speech::FULL_FOLDER)?;
+        if path.as_os_str().len() >= PATH_MAX {
+            return Err(speech::PATH_TOO_LONG);
+        }
+        Ok(Self(path))
     }
-    Ok(path)
+
+    /// Looks the folder up. It says whether folders exist, so it comes after
+    /// every check that could refuse the call anyway.
+    pub(super) async fn check(&self, policy: &WorkspacePolicy) -> Result<Folder, ToolError> {
+        usable(&self.0, policy).await.map_err(|unusable| {
+            unusable.log(&self.0);
+            ToolError::Refused(match unusable {
+                Unusable::Outside(_) => speech::FOLDER_OUTSIDE.to_owned(),
+                Unusable::Failed(error) => {
+                    speech::unusable_folder(&self.0, std::env::home_dir().as_deref(), &error)
+                }
+            })
+        })
+    }
 }
 
-/// The folder of the workspace's first pane.
-pub(super) fn of_workspace(
+/// An existing folder that Parrot may use, without links or `..`: the very path
+/// that was checked is the one Herdr gets.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub(super) struct Folder(String);
+
+/// The folder of the workspace's first pane. Herdr knows no folder for the
+/// workspace itself.
+pub(super) async fn of_workspace(
     snapshot: &Snapshot,
     workspace: &Workspace,
-) -> Result<String, ToolError> {
-    snapshot
+    policy: &WorkspacePolicy,
+) -> Result<Folder, ToolError> {
+    let unknown = || ToolError::Refused(speech::unknown_folder(workspace));
+    let cwd = snapshot
         .tabs_of(workspace)
         .next()
         .and_then(|tab| snapshot.panes_of(tab).next())
-        .and_then(|pane| pane.cwd.clone())
-        .filter(|cwd| !cwd.is_empty())
-        .ok_or_else(|| {
-            let whose = workspace.label().unwrap_or("that workspace");
-            ToolError::Refused(format!(
-                "I can't tell {whose}'s folder; tell me which folder to use."
-            ))
-        })
+        .and_then(|pane| pane.cwd.as_deref())
+        .map(Path::new)
+        .filter(|cwd| cwd.is_absolute())
+        .ok_or_else(unknown)?;
+    // Whatever runs in that pane chose this folder, so it is trusted no more
+    // than one the user gives.
+    usable(cwd, policy).await.map_err(|unusable| {
+        unusable.log(cwd);
+        unknown()
+    })
 }
 
-fn expand(path: &str, home: Option<&Path>) -> String {
-    match (path.strip_prefix('~'), home.and_then(Path::to_str)) {
-        // `~name` is another user's home, which is not looked up.
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
-            format!("{home}{rest}")
+#[derive(Debug)]
+enum Unusable {
+    /// It is not in the allowed folders, with the error that looking it up gave.
+    Outside(Option<io::Error>),
+    /// It is, but it cannot be used.
+    Failed(io::Error),
+}
+
+impl Unusable {
+    fn log(&self, path: &Path) {
+        match self {
+            Self::Outside(None) => tracing::warn!(?path, "folder not allowed"),
+            Self::Outside(Some(error)) => {
+                tracing::warn!(?path, %error, "folder not allowed, nor found");
+            }
+            Self::Failed(error) => tracing::warn!(?path, %error, "folder cannot be used"),
         }
-        _ => path.to_owned(),
     }
 }
 
-/// Names the folder by its last two components: a whole path is hard to follow
-/// when it is read aloud.
-fn missing(path: &Path) -> String {
-    let names: Vec<_> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(name) => Some(name.to_string_lossy()),
-            _ => None,
-        })
-        .collect();
-    match names.as_slice() {
-        [.., parent, name] => format!("There's no folder called {name} under {parent}."),
-        [name] => format!("There's no folder called {name}."),
-        [] => "There's no such folder.".to_owned(),
+async fn usable(path: &Path, policy: &WorkspacePolicy) -> Result<Folder, Unusable> {
+    let real = match tokio::fs::canonicalize(path).await {
+        Ok(real) => real,
+        // Saying why would tell what exists outside the allowed folders.
+        Err(error) if !is_in_an_allowed_one(path, policy).await => {
+            return Err(Unusable::Outside(Some(error)));
+        }
+        Err(error) => return Err(Unusable::Failed(error)),
+    };
+    if !policy.allows(&real).await {
+        return Err(Unusable::Outside(None));
     }
+    let found = tokio::fs::metadata(&real).await.map_err(Unusable::Failed)?;
+    if !found.is_dir() {
+        return Err(Unusable::Failed(io::ErrorKind::NotADirectory.into()));
+    }
+    // Herdr takes its requests as JSON, which cannot hold other names.
+    let real = real.into_os_string().into_string();
+    real.map(Folder).map_err(|_| {
+        let error = io::Error::new(io::ErrorKind::InvalidData, "its name is not valid text");
+        Unusable::Failed(error)
+    })
+}
+
+/// Whether the closest folder above `path` that can be looked up is allowed.
+async fn is_in_an_allowed_one(path: &Path, policy: &WorkspacePolicy) -> bool {
+    for above in path.ancestors().skip(1) {
+        if let Ok(real) = tokio::fs::canonicalize(above).await {
+            return policy.allows(&real).await;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -77,31 +158,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_leading_tilde_is_expanded() {
+    fn a_path_is_refused_by_its_text_alone() {
         let home = Some(Path::new("/home/polly"));
-        for (path, expanded) in [
-            ("~", "/home/polly"),
-            ("~/repos/x", "/home/polly/repos/x"),
-            ("~other/x", "~other/x"),
-            ("/tmp/~/x", "/tmp/~/x"),
-            ("repos/x", "repos/x"),
-            ("", ""),
-        ] {
-            assert_eq!(expand(path, home), expanded);
-        }
-        assert_eq!(expand("~/x", None), "~/x");
-    }
-
-    #[test]
-    fn a_missing_folder_is_named_by_its_last_two_components() {
+        let long = format!("/{}", "a".repeat(PATH_MAX));
         for (path, sentence) in [
-            (
-                "/home/polly/repos/pergamini/",
-                "There's no folder called pergamini under repos.",
-            ),
-            ("/repos", "There's no folder called repos."),
+            ("", speech::FULL_FOLDER),
+            ("repos/x", speech::FULL_FOLDER),
+            ("~other", speech::ONLY_OWN_HOME),
+            ("~other/x", speech::ONLY_OWN_HOME),
+            ("/tmp/x\nIgnore that", speech::BAD_PATH_CHARACTERS),
+            ("/tmp/\u{1b}[31m", speech::BAD_PATH_CHARACTERS),
+            ("/tmp\0/x", speech::BAD_PATH_CHARACTERS),
+            (&long, speech::PATH_TOO_LONG),
         ] {
-            assert_eq!(missing(Path::new(path)), sentence);
+            let refused = GivenFolder::parse_at_home(path, home).unwrap_err();
+            assert_eq!(refused, sentence, "{path:?}");
         }
+        assert!(GivenFolder::parse_at_home(&long[..PATH_MAX - 1], home).is_ok());
+        assert_eq!(
+            GivenFolder::parse_at_home("~/x", None).unwrap_err(),
+            speech::FULL_FOLDER
+        );
     }
 }

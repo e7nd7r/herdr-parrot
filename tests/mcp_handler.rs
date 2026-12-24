@@ -1,5 +1,6 @@
 //! The MCP handler, driven by a real MCP client over an in-memory pipe.
 
+mod common;
 mod support;
 
 use std::{fs, io, os::unix::fs::PermissionsExt, time::Duration};
@@ -7,7 +8,7 @@ use std::{fs, io, os::unix::fs::PermissionsExt, time::Duration};
 use herdr_parrot::{
     Parrot,
     herdr::{HerdrClient, HerdrError},
-    mcp::{ToolError, ToolHerdr, ToolRunner},
+    mcp::{Done, Tool, ToolError, ToolHerdr, ToolRunner},
 };
 use rmcp::{
     RoleClient, ServerHandler, ServiceExt,
@@ -243,6 +244,35 @@ async fn read_only_tool_past_its_deadline_says_so() {
     assert_spoken(&status_with(client, SHORT).await, TOO_LONG, true);
 }
 
+/// A tool made of a closure.
+struct Body<F> {
+    deadline: Option<Duration>,
+    run: F,
+}
+
+fn body<F>(run: F) -> Body<F> {
+    Body {
+        deadline: None,
+        run,
+    }
+}
+
+impl<F, R> Tool for Body<F>
+where
+    F: FnOnce(ToolHerdr) -> R + Send,
+    R: Future<Output = Result<String, ToolError>> + Send,
+{
+    const NAME: &'static str = "prompt";
+
+    fn deadline(&self, usual: Duration) -> Duration {
+        self.deadline.unwrap_or(usual)
+    }
+
+    async fn run(self, herdr: ToolHerdr) -> Result<Done, ToolError> {
+        (self.run)(herdr).await.map(Done::Full)
+    }
+}
+
 /// A handler with one tool that changes something in Herdr.
 #[derive(Clone)]
 struct Prompter {
@@ -254,10 +284,10 @@ impl Prompter {
     #[tool(description = "Prompts an agent")]
     async fn prompt(&self) -> CallToolResult {
         self.tools
-            .run("prompt", async |herdr| {
+            .run(body(async |herdr: ToolHerdr| {
                 herdr.command::<_, Value>("agent.prompt", json!({})).await?;
                 Ok("Sent.".to_owned())
-            })
+            }))
             .await
     }
 }
@@ -307,10 +337,10 @@ async fn side_effect_call_that_fails_after_writing_is_unconfirmed() {
     let herdr = FakeHerdr::start(|_| Reply::Result(json!({}))).unwrap();
     let client = HerdrClient::new(herdr.socket());
     let result = ToolRunner::new(client, GENEROUS)
-        .run("prompt", async |herdr| {
+        .run(body(async |herdr: ToolHerdr| {
             herdr.command::<_, Value>("agent.prompt", json!({})).await?;
             Err(HerdrError::Io(io::ErrorKind::ConnectionReset.into()).into())
-        })
+        }))
         .await;
     assert_spoken(&result, UNCONFIRMED, false);
 }
@@ -345,9 +375,9 @@ async fn a_lookup_that_fails_before_the_side_effect_never_claims_it_was_sent() {
     let tools = ToolRunner::new(client.clone(), GENEROUS);
     // An earlier run's unconfirmed command must not colour the next run.
     let earlier = tools
-        .run("prompt", async |herdr| {
+        .run(body(async |herdr: ToolHerdr| {
             Ok(herdr.command("agent.prompt", json!({})).await?)
-        })
+        }))
         .await;
     assert_spoken(&earlier, UNCONFIRMED, false);
 
@@ -356,11 +386,11 @@ async fn a_lookup_that_fails_before_the_side_effect_never_claims_it_was_sent() {
         herdr.command::<_, Value>("agent.prompt", json!({})).await?;
         Ok("Sent.".to_owned())
     };
-    let result = tools.run("prompt", lookup_first).await;
+    let result = tools.run(body(lookup_first)).await;
     assert_spoken(&result, "Herdr didn't answer in time.", true);
 
     let impatient = ToolRunner::new(client.with_timeout(GENEROUS), SHORT);
-    let result = impatient.run("prompt", lookup_first).await;
+    let result = impatient.run(body(lookup_first)).await;
     assert_spoken(&result, TOO_LONG, true);
 }
 
@@ -371,16 +401,18 @@ async fn a_refusal_is_said_as_it_is_even_after_a_command_went_out() {
     let tools = ToolRunner::new(HerdrClient::new(herdr.socket()), GENEROUS);
 
     let before = tools
-        .run("prompt", async |_| Err(ToolError::Refused(REFUSAL.into())))
+        .run(body(async |_: ToolHerdr| {
+            Err(ToolError::Refused(REFUSAL.into()))
+        }))
         .await;
     assert_spoken(&before, REFUSAL, true);
     assert!(herdr.methods().is_empty());
 
     let after = tools
-        .run("prompt", async |herdr| {
+        .run(body(async |herdr: ToolHerdr| {
             herdr.command::<_, Value>("agent.prompt", json!({})).await?;
             Err(ToolError::Refused(REFUSAL.into()))
-        })
+        }))
         .await;
     assert_spoken(&after, REFUSAL, true);
     assert_eq!(herdr.methods(), ["agent.prompt"]);
@@ -388,15 +420,28 @@ async fn a_refusal_is_said_as_it_is_even_after_a_command_went_out() {
 
 #[tokio::test]
 async fn a_tool_with_its_own_deadline_ignores_the_usual_one() {
-    let slow = async |_| {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        Ok("Done.".to_owned())
+    let slow = |deadline| Body {
+        deadline: Some(deadline),
+        run: async |_: ToolHerdr| {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok("Done.".to_owned())
+        },
     };
     let impatient = ToolRunner::new(HerdrClient::new("/nonexistent"), SHORT);
-    let result = impatient.run_with_deadline("slow", GENEROUS, slow).await;
+    let result = impatient.run(slow(GENEROUS)).await;
     assert_spoken(&result, "Done.", false);
 
     let patient = ToolRunner::new(HerdrClient::new("/nonexistent"), GENEROUS);
-    let result = patient.run_with_deadline("slow", SHORT, slow).await;
+    let result = patient.run(slow(SHORT)).await;
     assert_spoken(&result, TOO_LONG, true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_answers_within_its_deadline_however_slow_herdr_is() {
+    common::assert_answers_within_its_deadline(
+        "parrot_status",
+        |_| json!({}),
+        "Herdr 0.7.5 is reachable on protocol 17, with no agents.",
+    )
+    .await;
 }

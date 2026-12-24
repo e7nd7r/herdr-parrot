@@ -175,6 +175,12 @@ impl Snapshot {
             .filter(|pane| pane.workspace_id == workspace.id)
     }
 
+    /// The tab with this id.
+    #[must_use]
+    pub fn tab(&self, id: &str) -> Option<&Tab> {
+        self.tabs.iter().find(|tab| tab.id == id)
+    }
+
     /// The agent running in `pane`, if there is one.
     #[must_use]
     pub fn agent_in(&self, pane: &Pane) -> Option<&Agent> {

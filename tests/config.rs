@@ -11,7 +11,10 @@ use std::{
     process::{Output, Stdio},
 };
 
-use herdr_parrot::config::{ConfigDir, Settings};
+use herdr_parrot::{
+    config::{ConfigDir, Settings},
+    mcp::WorkspacePolicy,
+};
 use support::home::{Home, PUBLIC_URL, finish};
 
 trait ServeChecks {
@@ -324,7 +327,7 @@ fn serve_refuses_an_allowed_host_that_could_never_match() {
 #[test]
 fn serve_refuses_limits_of_zero() {
     let home = Home::initialized();
-    for setting in ["tool_deadline_secs", "herdr_max_reply_mb"] {
+    for setting in ["tool_deadline_secs", "herdr_max_reply_mb", "max_panes"] {
         fs::write(
             home.folder().join("config.toml"),
             format!("{setting} = 0\n"),
@@ -332,6 +335,43 @@ fn serve_refuses_limits_of_zero() {
         .unwrap();
         home.assert_serve_refuses(&format!("{setting} must be at least 1"));
     }
+}
+
+#[test]
+fn serve_refuses_a_folder_list_that_could_protect_nothing() {
+    let home = Home::initialized();
+    for setting in ["workspace_roots", "workspace_denied"] {
+        for bad in ["repos", "", "~other/x"] {
+            fs::write(
+                home.folder().join("config.toml"),
+                format!("{setting} = [{bad:?}]\n"),
+            )
+            .unwrap();
+            home.assert_serve_refuses(setting);
+        }
+    }
+}
+
+#[test]
+fn the_folder_and_pane_limits_come_from_the_settings() {
+    assert_eq!(
+        Settings::default().workspace_policy().unwrap(),
+        WorkspacePolicy::default()
+    );
+    let settings = Settings {
+        workspace_roots: vec!["/srv".into(), "~/repos".into()],
+        workspace_denied: Vec::new(),
+        max_panes: 3,
+        ..Settings::default()
+    };
+    assert_eq!(
+        settings.workspace_policy().unwrap(),
+        WorkspacePolicy {
+            roots: vec!["/srv".into(), std::env::home_dir().unwrap().join("repos")],
+            denied: Vec::new(),
+            max_panes: 3,
+        }
+    );
 }
 
 #[test]

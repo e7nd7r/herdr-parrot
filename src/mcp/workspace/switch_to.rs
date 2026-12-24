@@ -4,94 +4,86 @@ use schemars::JsonSchema;
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::json;
 
-use super::shared::{needed, pane_name, tab_name, which_workspace, workspace_name};
+use super::{
+    input::{Raw, no_workspace, which_workspace},
+    shared::pane_name,
+};
 use crate::{
-    herdr::{Agent, Snapshot, Tab},
-    mcp::{ToolError, ToolHerdr, resolve},
+    mcp::{Done, Tool, ToolError, ToolHerdr, resolve},
+    speech::{self, Front},
 };
 
 /// What to bring to the front.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct SwitchToInput {
     /// What target is.
-    #[schemars(required)]
-    kind: Option<Target>,
+    #[schemars(with = "Option<Kind>", required)]
+    kind: Raw,
     /// What to bring to the front: its name exactly as shown by list, or its
     /// id. For an agent, its agreed name or the id of its pane.
-    #[schemars(required)]
-    target: Option<String>,
-    /// The workspace it is in: its name exactly as shown by list, or its id.
-    /// Needed for a tab, pane or agent.
-    workspace: Option<String>,
+    #[schemars(with = "Option<String>", required)]
+    target: Raw,
+    /// Only for a tab, pane or agent, which need it: the workspace it is in, by
+    /// its name exactly as shown by list, or its id.
+    #[schemars(with = "Option<String>")]
+    workspace: Raw,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(inline)]
-enum Target {
+enum Kind {
     Workspace,
     Tab,
     Pane,
     Agent,
 }
 
-pub(super) async fn switch_to(herdr: ToolHerdr, input: SwitchToInput) -> Result<String, ToolError> {
-    let kind = needed(input.kind, "kind")?;
-    let target = needed(input.target.as_deref(), "target")?;
-    let scope = match kind {
-        Target::Workspace => target,
-        Target::Tab | Target::Pane | Target::Agent => which_workspace(input.workspace.as_deref())?,
-    };
+impl Tool for SwitchToInput {
+    const NAME: &'static str = "switch_to";
 
-    let snapshot = herdr.snapshot().await?;
-    let workspace = resolve::workspace(&snapshot, scope)?;
-    let (method, params, front) = match kind {
-        Target::Workspace => (
-            "workspace.focus",
-            json!({ "workspace_id": workspace.id }),
-            workspace_name(workspace).to_owned(),
-        ),
-        Target::Tab => {
-            let tab = resolve::tab(&snapshot, workspace, target)?;
-            let front = format!("{} in {}", tab_name(tab), workspace_name(workspace));
-            ("tab.focus", json!({ "tab_id": tab.id }), front)
-        }
-        Target::Pane => {
-            let pane = resolve::pane(&snapshot, workspace, target)?;
-            let name = pane_name(&snapshot, pane);
-            let front = format!("{name} in {}", parent(&snapshot, &pane.tab_id));
-            ("pane.focus", json!({ "pane_id": pane.id }), front)
-        }
-        Target::Agent => {
-            let agent = resolve::agent(&snapshot, workspace, target)?;
-            let front = format!(
-                "{} in {}",
-                agent_name(agent),
-                parent(&snapshot, &agent.tab_id)
-            );
-            // The pane id also reaches an agent that has no name.
-            ("agent.focus", json!({ "target": agent.pane_id }), front)
-        }
-    };
-    herdr.command::<_, IgnoredAny>(method, params).await?;
-    Ok(format!("{} is in front.", capitalized(&front)))
-}
+    async fn run(self, herdr: ToolHerdr) -> Result<Done, ToolError> {
+        let kind = self
+            .kind
+            .one_of(speech::KINDS_AND_AGENT)?
+            .ok_or_else(|| ToolError::Refused(speech::needed("kind")))?;
+        let target = self.target.needed_text("target")?;
+        let scope = match kind {
+            Kind::Workspace => {
+                no_workspace(&self.workspace)?;
+                target
+            }
+            Kind::Tab | Kind::Pane | Kind::Agent => which_workspace(&self.workspace)?,
+        };
 
-fn parent(snapshot: &Snapshot, tab_id: &str) -> String {
-    let tab: Option<&Tab> = snapshot.tabs.iter().find(|tab| tab.id == tab_id);
-    tab.map_or_else(|| "an unlabeled tab".to_owned(), tab_name)
-}
-
-fn agent_name(agent: &Agent) -> String {
-    match agent.name() {
-        Some(name) => format!("the {name} agent"),
-        None => format!("a {}", resolve::unnamed(agent)),
+        let snapshot = &herdr.snapshot().await?;
+        let workspace = resolve::workspace(snapshot, scope)?;
+        let (method, params, front) = match kind {
+            Kind::Workspace => (
+                "workspace.focus",
+                json!({ "workspace_id": workspace.id }),
+                Front::Workspace(workspace),
+            ),
+            Kind::Tab => {
+                let tab = resolve::tab(snapshot, workspace, target)?;
+                let params = json!({ "tab_id": tab.id });
+                ("tab.focus", params, Front::Tab(tab, workspace))
+            }
+            Kind::Pane => {
+                let pane = resolve::pane(snapshot, workspace, target)?;
+                let name = pane_name(&herdr, snapshot, workspace, pane).await;
+                let params = json!({ "pane_id": pane.id });
+                ("pane.focus", params, Front::Pane(name))
+            }
+            Kind::Agent => {
+                let agent = resolve::agent(snapshot, workspace, target)?;
+                // The pane id also reaches an agent that has no name.
+                let params = json!({ "target": agent.pane_id });
+                let front = Front::Agent(agent, snapshot.tab(&agent.tab_id));
+                ("agent.focus", params, front)
+            }
+        };
+        herdr.command::<_, IgnoredAny>(method, params).await?;
+        Ok(speech::in_front(&front).into())
     }
-}
-
-fn capitalized(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
 }

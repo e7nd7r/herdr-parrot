@@ -1,19 +1,25 @@
 //! The tools that organize Herdr's workspaces, tabs, panes and agents.
 
 mod create;
+mod create_request;
 mod folder;
+mod input;
 mod list;
 mod policy;
 mod rename;
 mod shared;
 mod switch_to;
 
+use std::sync::Arc;
+
 use rmcp::{handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router};
 
 use super::Parrot;
-use create::CreateInput;
+use create::Create;
+use create_request::CreateInput;
 use list::ListInput;
 pub use policy::WorkspacePolicy;
+pub(crate) use policy::expand_home;
 use rename::RenameInput;
 use switch_to::SwitchToInput;
 
@@ -26,9 +32,7 @@ impl Parrot {
         annotations(read_only_hint = true)
     )]
     async fn list(&self, Parameters(input): Parameters<ListInput>) -> CallToolResult {
-        self.tools
-            .run("list", |herdr| list::list(herdr, input))
-            .await
+        self.tools.run(input).await
     }
 
     /// Creates a workspace, tab or pane.
@@ -37,11 +41,8 @@ impl Parrot {
                        not come to the front; use switch_to for that"
     )]
     async fn create(&self, Parameters(input): Parameters<CreateInput>) -> CallToolResult {
-        self.tools
-            .run_with_deadline("create", create::DEADLINE, |herdr| {
-                create::create(herdr, input)
-            })
-            .await
+        let policy = Arc::clone(&self.policy);
+        self.tools.run(Create { input, policy }).await
     }
 
     /// Renames a workspace, tab or pane.
@@ -50,16 +51,12 @@ impl Parrot {
                        name agents"
     )]
     async fn rename(&self, Parameters(input): Parameters<RenameInput>) -> CallToolResult {
-        self.tools
-            .run("rename", |herdr| rename::rename(herdr, input))
-            .await
+        self.tools.run(input).await
     }
 
     /// Brings a workspace, tab, pane or agent to the front.
     #[tool(description = "Bring a workspace, tab, pane or agent to the front in Herdr")]
     async fn switch_to(&self, Parameters(input): Parameters<SwitchToInput>) -> CallToolResult {
-        self.tools
-            .run("switch_to", |herdr| switch_to::switch_to(herdr, input))
-            .await
+        self.tools.run(input).await
     }
 }

@@ -44,3 +44,34 @@ impl HerdrError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_error_that_rules_out_any_effect_is_definite() {
+        for (error, definite) in [
+            // Nothing was sent.
+            (HerdrError::NotRunning, true),
+            (HerdrError::UnsupportedProtocol { found: 16 }, true),
+            // Herdr said no.
+            (
+                HerdrError::Remote {
+                    code: "x".into(),
+                    message: "y".into(),
+                },
+                true,
+            ),
+            // The request may have arrived, and only its answer been lost.
+            (HerdrError::Timeout, false),
+            (
+                HerdrError::Io(std::io::ErrorKind::ConnectionReset.into()),
+                false,
+            ),
+            (HerdrError::Malformed("cut short".into()), false),
+        ] {
+            assert_eq!(error.is_definite(), definite, "{error:?}");
+        }
+    }
+}

@@ -4,66 +4,129 @@ use schemars::JsonSchema;
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::json;
 
-use super::shared::{
-    Kind, free_pane_label, free_tab_label, free_workspace_label, needed, pane_name, tab_name,
-    which_workspace,
+use super::{
+    input::{Raw, no_workspace, which_workspace},
+    shared::{Kind, Names, free_among_panes, free_among_tabs, free_among_workspaces, pane_name},
 };
 use crate::{
-    mcp::{ToolError, ToolHerdr, resolve},
-    names,
+    mcp::{Done, Tool, ToolError, ToolHerdr, resolve},
+    names, speech,
 };
 
 /// What to rename, and to what.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct RenameInput {
     /// What target is.
-    #[schemars(required)]
-    kind: Option<Kind>,
+    #[schemars(with = "Option<Kind>", required)]
+    kind: Raw,
     /// What to rename: its name exactly as shown by list, or its id.
-    #[schemars(required)]
-    target: Option<String>,
+    #[schemars(with = "Option<String>", required)]
+    target: Raw,
     /// The new name: lowercase letters, digits, hyphens and underscores,
     /// starting with a letter, at most 32 characters.
-    #[schemars(required)]
-    new_name: Option<String>,
-    /// The workspace it is in: its name exactly as shown by list, or its id.
-    /// Needed for a tab or pane.
-    workspace: Option<String>,
+    #[schemars(with = "Option<String>", required)]
+    new_name: Raw,
+    /// Only for a tab or pane, which need it: the workspace it is in, by its
+    /// name exactly as shown by list, or its id.
+    #[schemars(with = "Option<String>")]
+    workspace: Raw,
 }
 
-pub(super) async fn rename(herdr: ToolHerdr, input: RenameInput) -> Result<String, ToolError> {
-    let kind = needed(input.kind, "kind")?;
-    let target = needed(input.target.as_deref(), "target")?;
-    let new_name = needed(input.new_name.as_deref(), "new name")?;
+/// A checked request: [`parse`](Self::parse) is the only way to get one.
+struct RenameRequest {
+    target: Target,
+    new_name: String,
+}
 
-    let (method, params, old) = if kind == Kind::Workspace {
-        names::validate_workspace(new_name)?;
-        let snapshot = herdr.snapshot().await?;
-        let found = resolve::workspace(&snapshot, target)?;
-        free_workspace_label(&snapshot, new_name, Some(&found.id))?;
-        let old = found.label().map_or_else(
-            || "an unlabeled workspace".to_owned(),
-            |label| format!("workspace {label}"),
-        );
-        let params = json!({ "workspace_id": found.id, "label": new_name });
-        ("workspace.rename", params, old)
-    } else {
-        let workspace = which_workspace(input.workspace.as_deref())?;
-        names::validate(new_name)?;
-        let snapshot = herdr.snapshot().await?;
-        let workspace = resolve::workspace(&snapshot, workspace)?;
-        if kind == Kind::Tab {
-            let found = resolve::tab(&snapshot, workspace, target)?;
-            free_tab_label(&snapshot, workspace, new_name, Some(&found.id))?;
-            let params = json!({ "tab_id": found.id, "label": new_name });
-            ("tab.rename", params, tab_name(found))
-        } else {
-            let found = resolve::pane(&snapshot, workspace, target)?;
-            free_pane_label(&snapshot, workspace, new_name, Some(&found.id))?;
-            let params = json!({ "pane_id": found.id, "label": new_name });
-            ("pane.rename", params, pane_name(&snapshot, found))
+/// References, to be resolved.
+enum Target {
+    Workspace(String),
+    Tab { workspace: String, tab: String },
+    Pane { workspace: String, pane: String },
+}
+
+impl Names for RenameRequest {
+    fn name(&self) -> &str {
+        &self.new_name
+    }
+}
+
+impl RenameRequest {
+    fn parse(input: &RenameInput) -> Result<Self, ToolError> {
+        if input.kind.is("agent") {
+            return Err(ToolError::Refused(speech::AGENTS_ARE_NAMED.into()));
         }
-    };
-    herdr.command::<_, IgnoredAny>(method, params).await?;
-    Ok(format!("Renamed {old} to {new_name}."))
+        let kind = input
+            .kind
+            .one_of(speech::KINDS)?
+            .ok_or_else(|| ToolError::Refused(speech::needed("kind")))?;
+        let target = input.target.needed_text("target")?.to_owned();
+        let new_name = input.new_name.needed_text("new name")?;
+        // No catch-all arm: a new kind has its own rules for names and scope,
+        // and must not fall into those of another.
+        let target = match kind {
+            Kind::Workspace => {
+                no_workspace(&input.workspace)?;
+                names::validate_workspace(new_name)?;
+                Target::Workspace(target)
+            }
+            Kind::Tab => {
+                let workspace = which_workspace(&input.workspace)?.to_owned();
+                names::validate(new_name)?;
+                Target::Tab {
+                    workspace,
+                    tab: target,
+                }
+            }
+            Kind::Pane => {
+                let workspace = which_workspace(&input.workspace)?.to_owned();
+                names::validate(new_name)?;
+                Target::Pane {
+                    workspace,
+                    pane: target,
+                }
+            }
+        };
+        Ok(Self {
+            target,
+            new_name: new_name.to_owned(),
+        })
+    }
+}
+
+impl Tool for RenameInput {
+    const NAME: &'static str = "rename";
+
+    async fn run(self, herdr: ToolHerdr) -> Result<Done, ToolError> {
+        let request = &RenameRequest::parse(&self)?;
+        let new_name = request.name();
+        let snapshot = herdr.snapshot().await?;
+        // No catch-all arm, for the same reason as above.
+        let (method, params, old) = match &request.target {
+            Target::Workspace(workspace) => {
+                let found = resolve::workspace(&snapshot, workspace)?;
+                free_among_workspaces(&snapshot, request, Some(&found.id))?;
+                let params = json!({ "workspace_id": found.id, "label": new_name });
+                let old = speech::workspace_with_kind(found);
+                ("workspace.rename", params, old)
+            }
+            Target::Tab { workspace, tab } => {
+                let workspace = resolve::workspace(&snapshot, workspace)?;
+                let found = resolve::tab(&snapshot, workspace, tab)?;
+                free_among_tabs(&snapshot, workspace, request, Some(&found.id))?;
+                let params = json!({ "tab_id": found.id, "label": new_name });
+                ("tab.rename", params, speech::tab_name(Some(found)))
+            }
+            Target::Pane { workspace, pane } => {
+                let workspace = resolve::workspace(&snapshot, workspace)?;
+                let found = resolve::pane(&snapshot, workspace, pane)?;
+                free_among_panes(&snapshot, workspace, request, Some(&found.id))?;
+                let params = json!({ "pane_id": found.id, "label": new_name });
+                let old = pane_name(&herdr, &snapshot, workspace, found).await;
+                ("pane.rename", params, old.to_string())
+            }
+        };
+        herdr.command::<_, IgnoredAny>(method, params).await?;
+        Ok(speech::renamed(&old, new_name).into())
+    }
 }
