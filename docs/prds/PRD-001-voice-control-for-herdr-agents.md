@@ -3,7 +3,7 @@ title: "PRD-001: Voice control for Herdr agents"
 date: 2026-12-13
 status: in-design        # draft -> agreed -> in-design -> committed -> accepted
 servedBy: EPIC-001       # tracked in docs/tracker.md
-designs: [DES-001, DES-002, DES-003]  # DES-XXX per design session, appended by /dev-design
+designs: [DES-001, DES-002, DES-003, DES-004]  # DES-XXX per design session, appended by /dev-design
 changelog:
   - 2026-12-13: Moved into the repo from a Claude Doc; stories numbered US-01..US-07
   - 2026-12-13: Acceptance criteria for US-01..US-07; NFR-01 security, NFR-02 responsiveness, NFR-03 spoken brevity
@@ -17,6 +17,8 @@ changelog:
   - 2026-12-23: US-09 traced to EPIC001-F9 tasks T1 to T3; a relative `--listen` path followed by `:cd` is a known limitation (DES-003)
   - 2026-12-23: EPIC001-F1 in progress: US-05 AC-3, NFR-01 and NFR-02 (diagnostic call) built under DES-001; verdicts wait for the demo through the tunnel
   - 2026-12-23: EPIC001-F8 in progress: US-08, US-05 AC-1/AC-2 (sign-in) and NFR-01 built under DES-002; verdicts wait for the sign-in demo with both clients
+  - 2026-12-23: DES-004 (draft) designs EPIC001-F6: US-04 and US-03 AC-4/AC-5 (agreed names move from F4 to F6)
+  - 2026-12-23: US-10 "Arrange panes by voice" added for EPIC001-F10 (layout control split out of F6); Deferred narrowed to reordering workspaces and tabs, and saved layouts
 ---
 
 # PRD-001: Voice control for Herdr agents
@@ -91,6 +93,8 @@ like "backend", and hear its reply so that I can steer it hands-free.
 - There is no wait limit: the assistant acts as an orchestrator that schedules
   its own rechecks of an agent's status rather than holding the conversation
   until the agent finishes.
+- AC-4 and AC-5 (agreed names) are served by EPIC001-F6 (DES-004); AC-1 to
+  AC-3 and AC-6 by EPIC001-F4.
 
 ### US-04: Organize workspaces by voice
 As a user, I want to organize my workspaces, tabs, panes and agents by voice
@@ -184,6 +188,28 @@ I have open without my configuring sockets or changing my Neovim setup.
 - What uses the connection (an editor tool exposed to the assistant) is a
   later story.
 
+### US-10: Arrange panes by voice
+As a user, I want to arrange the panes inside my tabs by voice (resize, swap,
+reposition, move and zoom them), so that I can lay out my work without the
+keyboard.
+
+**Acceptance criteria** (draft)
+- [ ] AC-1: When I ask to resize a pane to a ratio (for example "make backend
+  a third of the width"), then its split takes that ratio.
+- [ ] AC-2: When I ask to swap two panes, then each takes the other's place.
+- [ ] AC-3: When I ask to move a pane to another position inside its tab
+  (for example "put tests below the editor"), then it is there afterwards.
+- [ ] AC-4: When I ask to move a pane to another tab, then it moves there;
+  given an agent is running in that pane, then I am told it can't be moved
+  while the agent runs, and nothing moves.
+- [ ] AC-5: When I ask to zoom a pane, then it fills its tab; when I ask to
+  unzoom, then the layout is as before.
+
+**Notes**
+- Designed later as DES-005 (EPIC001-F10). Refusing to move a pane with a
+  running agent is temporary: Herdr's `pane.move` is reported to kill the
+  agent in the moved pane.
+
 ## Non-functional Requirements
 
 ### NFR-01: Security of the exposed endpoint
@@ -218,8 +244,8 @@ Everything a tool returns ends up spoken, so it must stay short.
 
 ## Deferred
 
-- Rearranging workspaces, tabs and panes by voice (moving, reordering,
-  layouts): not critical for the first version.
+- Reordering workspaces and tabs, and saved layouts: not critical for the
+  first version. Arranging panes is US-10.
 - Direct voice commands to jump to an agent and dictate straight to it, with no
   assistant in between.
 - Reading documents and other files my agents produce, right on my phone.
@@ -245,13 +271,14 @@ _None stated yet._
 |------|--------|-----------|---------|-----------|
 | US-01 | — (open) | — | — | — |
 | US-02 | — (open) | — | — | — |
-| US-03 | — (open) | — | — | — |
-| US-04 | — (open) | — | — | — |
+| US-03 | DES-004 (AC-4, AC-5) | EPIC001-F6 (AC-4, AC-5) | — | — |
+| US-04 | DES-004 | EPIC001-F6 | — | — |
 | US-05 | DES-001 (AC-3), DES-002 (AC-1, AC-2 under OAuth) | EPIC001-F1, EPIC001-F8 | — | — |
 | US-06 | — (open) | — | — | — |
 | US-07 | — (open) | — | — | — |
 | US-08 | DES-002 | EPIC001-F8 (T1, T2, T3, T4) | — | — |
 | US-09 | DES-003 | EPIC001-F9 (T1, T2, T3) | — | — |
+| US-10 | — (open) | — | — | — |
 | NFR-01 | DES-001, DES-002 | EPIC001-F1, EPIC001-F8 | — | — |
 | NFR-02 | DES-001 | EPIC001-F1 | — | — |
 | NFR-03 | — (open) | — | — | — |
