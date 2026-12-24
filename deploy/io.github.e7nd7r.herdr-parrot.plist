@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template: launchd expands neither ~ nor variables, so `just service-install`
+  replaces every value that starts with FILLED_IN with an absolute path.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.github.e7nd7r.herdr-parrot</string>
+	<key>Program</key>
+	<string>FILLED_IN/herdr-parrot</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>herdr-parrot</string>
+		<string>serve</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>FILLED_IN</string>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>FILLED_IN/herdr-parrot.log</string>
+	<key>StandardErrorPath</key>
+	<string>FILLED_IN/herdr-parrot.log</string>
+</dict>
+</plist>
