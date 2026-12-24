@@ -5,7 +5,6 @@ binary := cargo_root / "bin/herdr-parrot"
 template := justfile_directory() / "deploy" / label + ".plist"
 plist := home_directory() / "Library/LaunchAgents" / label + ".plist"
 log := home_directory() / "Library/Logs/herdr-parrot/herdr-parrot.log"
-max_log_bytes := "10000000"
 
 # List the recipes
 default:
@@ -41,18 +40,17 @@ service-install: _require-binary service-stop && service-start
     new={{ quote(plist + ".new") }}
     trap 'rm -f "$new"' EXIT
     install -m 644 {{ quote(template) }} "$new"
-    # plutil escapes the paths for XML; sed would not. The path goes in Program
-    # because plutil inserts into arrays even when told to replace.
+    # plutil escapes the paths for XML; sed would not. In arrays it can only
+    # insert, so the binary goes in Program and the log is the last argument.
     plutil -replace Program -string {{ quote(binary) }} "$new"
     plutil -replace EnvironmentVariables.HOME -string {{ quote(home_directory()) }} "$new"
-    plutil -replace StandardOutPath -string {{ quote(log) }} "$new"
-    plutil -replace StandardErrorPath -string {{ quote(log) }} "$new"
+    plutil -insert ProgramArguments -string {{ quote(log) }} -append "$new"
     mv "$new" {{ quote(plist) }}
     # launchd remembers a disabled service even after it is removed, and
     # refuses to load it.
     launchctl enable {{ quote(domain / label) }}
 
-# Start the LaunchAgent, setting an oversized log aside; does nothing if it is running
+# Start the LaunchAgent; does nothing if it is running
 [macos]
 service-start:
     #!/usr/bin/env bash
@@ -64,12 +62,6 @@ service-start:
     if launchctl print {{ quote(domain / label) }} >/dev/null 2>&1; then
         launchctl kickstart {{ quote(domain / label) }}
     else
-        # Only while the service is unloaded: a running one would keep writing
-        # to the renamed file.
-        log={{ quote(log) }}
-        if [[ -f "$log" ]] && (( $(wc -c <"$log") > {{ max_log_bytes }} )); then
-            mv -f "$log" "$log.old"
-        fi
         launchctl bootstrap {{ quote(domain) }} {{ quote(plist) }}
     fi
 

@@ -2,7 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   Template: launchd expands neither ~ nor variables, so `just service-install`
-  replaces every value that starts with FILLED_IN with an absolute path.
+  replaces every value that starts with FILLED_IN with an absolute path and
+  adds the log file's path to the end of ProgramArguments.
 -->
 <plist version="1.0">
 <dict>
@@ -14,6 +15,7 @@
 	<array>
 		<string>herdr-parrot</string>
 		<string>serve</string>
+		<string>--log-file</string>
 	</array>
 	<key>EnvironmentVariables</key>
 	<dict>
@@ -26,13 +28,15 @@
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
-	<!-- Seconds to finish requests in flight before SIGKILL. A tool call may
-	     take 10 by default. -->
+	<!-- Seconds from SIGTERM to SIGKILL. Must be longer than serve gives
+	     requests in flight to finish. -->
 	<key>ExitTimeOut</key>
 	<integer>15</integer>
+	<!-- serve writes the log itself, because launchd would let it grow without
+	     limit. -->
 	<key>StandardOutPath</key>
-	<string>FILLED_IN/herdr-parrot.log</string>
+	<string>/dev/null</string>
 	<key>StandardErrorPath</key>
-	<string>FILLED_IN/herdr-parrot.log</string>
+	<string>/dev/null</string>
 </dict>
 </plist>

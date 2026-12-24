@@ -67,8 +67,8 @@ example `HERDR_PARROT_LISTEN=127.0.0.1:9000`.
 herdr-parrot serve
 ```
 
-It runs until Ctrl-C or SIGTERM, finishing the requests in flight, and must be
-running for any client to work. Settings are read at startup, so restart it
+It runs until Ctrl-C or SIGTERM, then gives requests in flight 5 seconds to
+finish. It must be running for any client to work. Settings are read at startup, so restart it
 after editing `config.toml`; signed-in clients stay signed in. `HERDR_SOCKET_PATH` selects a Herdr socket other than
 `~/.config/herdr/herdr.sock`.
 
@@ -94,12 +94,14 @@ just service-logs        # should show "listening on http://127.0.0.1:8787"
 
 To update Parrot, run `just install` and then `just service-restart`.
 
-The log is `~/Library/Logs/herdr-parrot/herdr-parrot.log`. When it is over 10 MB,
-`just service-restart`, or `just service-start` after a stop, renames it to
-`herdr-parrot.log.old`, replacing the previous old copy, and a new log begins.
-Nothing rotates it while Parrot runs, and strangers who find the public address
-can add lines to it, so restart now and then. Request paths are cut at 200
-characters to slow that down.
+The log is `~/Library/Logs/herdr-parrot/herdr-parrot.log`. At 10 MB it is renamed
+to `herdr-parrot.log.1`, the older ones move up to `.4`, and the oldest is
+deleted, so the log never takes more than about 50 MB. Strangers who find the
+public address can still fill it with junk and push older lines out. To slow that
+down, the path, method and host of a request are cut at 200 characters.
+
+The LaunchAgent gets this by running `serve --log-file` with that path. Do not
+run a second `serve` with the same log file.
 
 The LaunchAgent does not see variables set in your shell, such as `RUST_LOG`,
 `HERDR_SOCKET_PATH` or `HERDR_PARROT_*`. Put settings in `config.toml`. For the
@@ -198,6 +200,6 @@ done | sort -k2 -n |
 | `405` on `GET` | Expected: Parrot keeps no sessions and offers no event stream. |
 | "Herdr isn't running on the laptop." | Herdr is stopped, or uses another socket. |
 
-Logs go to stderr, which the LaunchAgent writes to its log file;
+Logs go to stderr, or to a file with `serve --log-file`, as the LaunchAgent does;
 `RUST_LOG=debug` shows more. The HTTP and MCP libraries are capped at warnings
 whatever `RUST_LOG` says, because below that they log message bodies.

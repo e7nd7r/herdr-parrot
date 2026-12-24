@@ -21,6 +21,7 @@ changelog:
   - 2026-12-23 (v1): Changes found while implementing, agreed with the owner: an error reply with an empty id is `Remote`; side-effect tools report "sent, but no confirmation yet" for any unconfirmed Herdr call, not only at the tool deadline; `O_NOFOLLOW` dropped as redundant with `create_new`; gitleaks named as the CI secret scan
   - 2026-12-23 (v1): Additions made while implementing, approved by the owner: `command` for requests that change something; a port allowed in `public_url`; `allowed_hosts` entries validated at startup; `tool_deadline_secs` and `herdr_max_reply_mb` written to the default `config.toml`; `src/logging.rs` and `src/http/guard.rs`
   - 2026-12-23 (v1): From the PR review: `command` lives on `ToolHerdr`, which only `ToolRunner::run` hands out (`src/mcp/tool.rs`); `serve` refuses limits of zero; a failed folder sync after the rename is a warning
+  - 2026-12-23 (v1): Logging revised, approved by the owner: `serve --log-file` writes a log of limited size itself, because launchd would let the file it captures grow without limit; text from requests is cut in log lines; `file-rotate` added
 ---
 
 # DES-001: Foundation — an authenticated remote MCP endpoint in front of Herdr
@@ -460,10 +461,22 @@ Later features append their own rules.
 
 ### Logging
 
-To stderr, level from `RUST_LOG` (default `info`). One line per request:
+To stderr, or with `serve --log-file <path>` to that file; level from
+`RUST_LOG` (default `info`). One line per request:
 method, path, status, duration in ms; one line per tool call: tool name,
 outcome, duration in ms. Never logged: the `Authorization` header, the token,
 request or response bodies, tool output, pane text.
+
+**Limited size.** The LaunchAgent uses `--log-file`. launchd can only append a
+job's output to one file, which strangers could grow through the public address
+until the disk is full. Parrot sets its file aside at 10 MB (`.1` to `.4`) and
+deletes the oldest, so 5 files take about 50 MB at most. The limit is on size, not
+time: a flood can fill the disk within a day. Panics and the error that ends
+`serve` go to the file too, because nobody sees the LaunchAgent's stderr.
+
+**Limited lines.** The method, path and `Host` of a request are cut at 200
+characters, counted after escaping, in the request log and in the host guard. A
+log of limited size can still be flushed by junk; short lines make that slower.
 
 Dependencies log message bodies at debug and trace, and appending directives
 to `RUST_LOG` is not enough: `EnvFilter` applies the most specific matching
@@ -494,6 +507,7 @@ anything else is an escalation.
 | `clap` | 4.6.10, feature `derive` | command line |
 | `thiserror` | 2.0.21 | typed errors |
 | `getrandom` | 0.4.4 | token generation |
+| `file-rotate` | 0.9.0 (exact; verified on crates.io on 2026-12-23) | log files of limited size |
 | `subtle` | 2.6.1 | constant-time token comparison |
 | `figment` | 0.10.19, features `toml`, `env` | layered settings: defaults, `config.toml`, `HERDR_PARROT_*` |
 | `toml` | 1.2.3 | reading and writing `credentials`; writing the default `config.toml` |
@@ -539,7 +553,7 @@ src/
   lib.rs
   cli.rs
   config.rs
-  logging.rs         # RUST_LOG filter and the fixed cap
+  logging.rs         # RUST_LOG filter, the fixed cap and the log file
   speech.rs
   herdr/
     mod.rs           # HerdrClient, HerdrInfo
@@ -688,6 +702,7 @@ docs/
 | Where are listen address and allowed hosts set? | `config.toml` | Keeps the launch command plain; holds no secrets, so it can be versioned. |
 | How are settings loaded? | `figment`: defaults, `config.toml`, `HERDR_PARROT_*` env vars, last wins | One typed struct, overridable per run without editing the file. |
 | Do secrets go through figment? | No: `credentials` is read on its own | A secret can then never leak through an env var or a settings dump. |
+| Who writes the LaunchAgent's log? | `serve`, with `--log-file`: 5 files of 10 MB | launchd never rotates what it captures, and rotating only at a restart leaves the size unlimited in between. |
 | Can `RUST_LOG` expose bodies? | No: the `RUST_LOG` filter AND a fixed `Targets` cap (HTTP and MCP crates at `warn`) | Appended directives lose to more specific ones; a second filter cannot be overridden. |
 | Where does CI run? | GitHub-hosted `ubuntu-latest` only, for now; macOS CI is deferred because GitHub's hosted macOS runners are not picking up jobs (capacity) | Fork PRs on a public repo must not run on a personal machine. Restoring macOS CI is a follow-up task under EPIC001-F9, the first feature with macOS-only code. |
 | How do errors reach the user? | One spoken sentence per error type | Replies are spoken; details stay in the log. |

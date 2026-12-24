@@ -19,7 +19,7 @@ use std::{
 use serde_json::json;
 use support::{
     fake_herdr::{FakeHerdr, Reply},
-    home::{CLIENT, Home, PUBLIC_URL},
+    home::{CLIENT, Home, PUBLIC_URL, finish},
     http::{Response, initialize, post_mcp, send, tool_call},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -360,6 +360,28 @@ async fn a_stalled_client_cannot_hold_up_a_stop() {
     assert!(status.success(), "{status}: {log}");
     assert!(sent.elapsed() < Duration::from_secs(8), "{log}");
     assert!(!home.file("control.sock").exists());
+}
+
+#[test]
+fn a_log_file_replaces_stderr_and_shows_why_serve_stopped() {
+    let home = Home::initialized();
+    let path = home.path().join("p.log");
+    let mut command = home.command(&["serve", "--log-file"]);
+    command
+        .arg(&path)
+        .env("HERDR_PARROT_TOOL_DEADLINE_SECS", "0");
+    assert!(!finish(&mut command).status.success());
+    let log = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        log.contains("tool_deadline_secs must be at least 1"),
+        "{log}"
+    );
+
+    let mut command = home.command(&["serve", "--log-file", "/missing/p.log"]);
+    let output = finish(&mut command);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("cannot write the log file"), "{stderr}");
 }
 
 /// What `auth code` prints.
