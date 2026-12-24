@@ -64,7 +64,7 @@ pub fn tab<'a>(
 /// When none or several match.
 pub fn pane<'a>(
     snapshot: &'a Snapshot,
-    workspace: &Workspace,
+    workspace: &'a Workspace,
     reference: &str,
 ) -> Result<&'a Pane, Unresolved> {
     let agent_name = |p: &Pane| snapshot.agent_in(p).and_then(Agent::name);
@@ -74,10 +74,7 @@ pub fn pane<'a>(
         reference,
     }
     .only(
-        snapshot
-            .panes
-            .iter()
-            .filter(|p| p.workspace_id == workspace.id),
+        snapshot.panes_in(workspace),
         |p| p.label() == Some(reference) || p.id == reference || agent_name(p) == Some(reference),
         |p| with_id(&name_or_unlabeled(p.label(), "pane"), &p.id),
         |p| {
@@ -144,7 +141,8 @@ pub(super) fn describe_agent(agent: &Agent) -> String {
     }
 }
 
-fn unnamed(agent: &Agent) -> String {
+/// `claude agent with no agreed name`.
+pub(super) fn unnamed(agent: &Agent) -> String {
     format!("{} with no agreed name", kind_of(agent))
 }
 

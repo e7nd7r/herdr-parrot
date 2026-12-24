@@ -33,3 +33,14 @@ pub enum HerdrError {
         found: u32,
     },
 }
+
+impl HerdrError {
+    /// Whether Herdr certainly did not carry out the request. After any other
+    /// error a request that changes something may still have taken effect.
+    pub(crate) fn is_definite(&self) -> bool {
+        match self {
+            Self::NotRunning | Self::Remote { .. } | Self::UnsupportedProtocol { .. } => true,
+            Self::Timeout | Self::Io(_) | Self::Malformed(_) => false,
+        }
+    }
+}

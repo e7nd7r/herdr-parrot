@@ -5,6 +5,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use serde_json::{Value, json};
@@ -28,6 +29,8 @@ pub enum Reply {
         /// Herdr's error message.
         message: &'static str,
     },
+    /// A success reply that echoes the request id, after a wait.
+    Slow(Duration, Value),
     /// These exact bytes, then close.
     Raw(Vec<u8>),
     /// These exact bytes, then keep the connection open without closing it.
@@ -109,6 +112,10 @@ async fn answer(
     let id = &request["id"];
     match script(&request) {
         Reply::Result(result) => {
+            write_line(&mut stream, &json!({ "id": id, "result": result })).await
+        }
+        Reply::Slow(wait, result) => {
+            tokio::time::sleep(wait).await;
             write_line(&mut stream, &json!({ "id": id, "result": result })).await
         }
         Reply::Error { code, message } => {

@@ -16,6 +16,23 @@ pub(crate) const UNCONFIRMED: &str = "I sent it, but I don't have a confirmation
 /// `list` was given a tab without the workspace it is in.
 pub(crate) const WHICH_WORKSPACE_FOR_TAB: &str = "Which workspace is that tab in?";
 
+/// A tool that acts inside a workspace was not told which.
+pub(crate) const WHICH_WORKSPACE: &str = "Which workspace? I need it for that.";
+
+/// A new pane was asked for without saying where it goes.
+pub(crate) const NEXT_TO_WHAT: &str =
+    "Next to which tab or pane? Tell me which, and whether it's a tab or a pane.";
+
+/// A new workspace was asked for without its folder.
+pub(crate) const WHICH_FOLDER: &str = "I need the folder for the new workspace.";
+
+/// A folder is neither absolute nor in the home folder.
+pub(crate) const FULL_FOLDER: &str = "Give me the full folder, like ~/repos/pergamini.";
+
+/// A new pane's share of the split is out of range.
+pub(crate) const BAD_RATIO: &str =
+    "The ratio is the new pane's share, from 0.1 to 0.9, like 0.3 for a small pane.";
+
 /// Something that can be said to the user in one sentence.
 pub trait Spoken {
     /// The sentence.

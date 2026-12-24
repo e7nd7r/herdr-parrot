@@ -130,16 +130,27 @@ async fn initialize_reports_identity_and_instructions() {
 }
 
 #[tokio::test]
-async fn the_tools_that_change_nothing_are_declared_read_only() {
+async fn only_the_tools_that_change_nothing_are_declared_read_only() {
     let session = Session::start(Parrot::new(HerdrClient::new("/nonexistent"), GENEROUS)).await;
 
     let tools = session.client.list_all_tools().await.unwrap();
-    let names: Vec<_> = tools.iter().map(|t| t.name.as_ref()).collect();
-    assert_eq!(names, ["list", "parrot_status"]);
-    for tool in &tools {
-        let annotations = tool.annotations.as_ref().unwrap();
-        assert_eq!(annotations.read_only_hint, Some(true), "{}", tool.name);
-    }
+    let read_only: Vec<_> = tools
+        .iter()
+        .map(|tool| {
+            let hint = tool.annotations.as_ref().and_then(|a| a.read_only_hint);
+            (tool.name.as_ref(), hint == Some(true))
+        })
+        .collect();
+    assert_eq!(
+        read_only,
+        [
+            ("create", false),
+            ("list", true),
+            ("parrot_status", true),
+            ("rename", false),
+            ("switch_to", false),
+        ]
+    );
 
     session.finish().await;
 }

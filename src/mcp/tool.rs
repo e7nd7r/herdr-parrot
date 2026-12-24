@@ -15,6 +15,7 @@ use tokio::time::timeout;
 use super::resolve::Unresolved;
 use crate::{
     herdr::{HerdrClient, HerdrError, HerdrInfo, Snapshot},
+    names::NameError,
     speech,
 };
 
@@ -36,6 +37,12 @@ pub enum ToolError {
 impl From<Unresolved> for ToolError {
     fn from(unresolved: Unresolved) -> Self {
         Self::Refused(unresolved.to_string())
+    }
+}
+
+impl From<NameError> for ToolError {
+    fn from(error: NameError) -> Self {
+        Self::Refused(error.to_string())
     }
 }
 
@@ -184,13 +191,7 @@ impl ToolRunner {
             }
             Ok(Err(ToolError::Herdr(error))) => {
                 tracing::warn!(tool = name, %error, "Herdr call failed");
-                let is_definite = match error {
-                    HerdrError::NotRunning
-                    | HerdrError::Remote { .. }
-                    | HerdrError::UnsupportedProtocol { .. } => true,
-                    HerdrError::Timeout | HerdrError::Io(_) | HerdrError::Malformed(_) => false,
-                };
-                if command_started && !is_definite {
+                if command_started && !error.is_definite() {
                     unconfirmed()
                 } else {
                     ("error", error.into())
