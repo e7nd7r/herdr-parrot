@@ -20,6 +20,7 @@ changelog:
   - 2026-12-23 (v1): OAuth state split by content: `signing.key` and `tokens.json` replace `credentials`, lock renamed `state.lock`
   - 2026-12-23 (v1): Startup checks clarified during implementation: the folder is refused for any group or other permission bit instead of "not 0700", since stricter modes expose nothing (a write that fails for lack of owner permission says so); the hint is `init --force` when either state file exists, since plain `init` refuses then
   - 2026-12-23 (v1): Abuse limits tightened after code review: an IPv6 /64 counts as one address, `GET /authorize` is limited, limiters and concurrent fetches are capped, and failed fetches are remembered for 1 minute
+  - 2026-12-23 (v1): Second code review: a full limiter forgets the address with the oldest last request instead of refusing new ones; expired refresh tokens are dropped on every write, and a rotated token presented after it expires gets `invalid_grant` without revoking its family
 ---
 
 # DES-002: OAuth — sign in Claude clients with a one-time code
@@ -212,9 +213,10 @@ Changes only on `init` and on `auth revoke` (which rotates it).
 ]}
 ```
 
-Changes on every refresh rotation, family revocation, revoke and startup
-prune. No client secrets and no sign-in code are stored anywhere: CIMD
-clients are public, and the sign-in code exists only in `serve`'s memory.
+Changes on every new sign-in, refresh rotation, family revocation, revoke and
+startup prune. Every write also drops expired entries. No client secrets and
+no sign-in code are stored anywhere: CIMD clients are public, and the sign-in
+code exists only in `serve`'s memory.
 
 **Single writer.** While `serve` runs it holds an exclusive lock on
 `state.lock` (`std::fs::File::try_lock`, stable since Rust 1.89) for its
@@ -320,11 +322,14 @@ The authorization code stays bound to the exact `redirect_uri` sent to
   minutes; beyond that, `429` without checking or counting the guess.
   `GET /authorize` has its own limit of 30, checked before any fetch. An IPv6
   /64 counts as one address, because one subscriber can use any address in it.
-  Each limiter remembers at most 10,000 addresses and refuses new ones while
-  full. The client IP is the right-most `X-Forwarded-For` entry when the TCP
-  peer is loopback (the tunnel), otherwise the peer address. Someone who knows
-  the URL can still burn a pending code from many addresses; that only costs
-  the user a new `auth code`.
+  Each limiter remembers at most 10,000 addresses; when full, it forgets the
+  one whose last request is oldest. This does not weaken the protection against
+  guessing, which comes from the 5-failure cap on the code whatever the
+  address, while refusing new addresses would let anyone with enough of them
+  lock the owner out of sign-in. The client IP is the right-most
+  `X-Forwarded-For` entry when the TCP peer is loopback (the tunnel), otherwise
+  the peer address. Someone who knows the URL can still burn a pending code
+  from many addresses; that only costs the user a new `auth code`.
 - On success the browser is redirected to
   `redirect_uri?code=<authorization code>&state=<state>&iss=<public_url>`.
 - **Authorization codes**: 32 random bytes, in memory only, single use, valid
@@ -348,7 +353,8 @@ refresh token. Every response carries `Cache-Control: no-store`.
   marked `rotated` and a new entry in the same family is added (one atomic
   write); an entry that is **already rotated** means the token was reused,
   so the **whole family is deleted** and the request fails with
-  `invalid_grant`.
+  `invalid_grant`. A rotated token presented after it expires also gets
+  `invalid_grant`, but its family is not revoked.
 - Success: `{"access_token":"…","token_type":"Bearer","expires_in":3600,"refresh_token":"…"}`.
 - Errors follow RFC 6749 §5.2 / OAuth 2.1: `invalid_request`, `invalid_grant`,
   `unsupported_grant_type`, `invalid_client` (unknown or mismatched
@@ -530,7 +536,7 @@ tests/
 | Who writes the state files? | `serve` alone while it runs (`state.lock` + mutex); the CLI goes through `control.sock` | Atomic rename prevents torn files, not lost updates. |
 | Brute force on the sign-in code? | Mutex around check-and-increment; 5 attempts; 5 POSTs per address (IPv6: per /64) per 10 minutes | Parallel guesses cannot exceed the limit; burning the code needs many addresses. |
 | Access tokens? | HMAC-SHA256, 1 hour, `iss`/`aud`/`client_id`, MAC checked first with `verify_slice`, no skew | Nothing on disk; constant time; issuer and verifier share a clock. |
-| Refresh tokens? | 30 days, SHA-256 stored, rotated in families; reuse revokes the family; pruned at startup; no grace window | Detects stolen tokens; the file does not grow. |
+| Refresh tokens? | 30 days, SHA-256 stored, rotated in families; reuse before expiry revokes the family; expired ones dropped at startup and on every write; no grace window | Detects stolen tokens; the file does not grow. |
 | Reused authorization code? | Refused, and its family revoked | OAuth 2.1 §4.1.3. |
 | `POST /authorize`? | Re-validates everything; page framed nowhere, never cached, names client and server | No trust in echoed fields; no clickjacking; the user sees what they approve. |
 | Moving from the static token? | `serve` refuses the old format and says to run `init --force`; the static-token code is deleted | A leftover token can never authenticate. |
