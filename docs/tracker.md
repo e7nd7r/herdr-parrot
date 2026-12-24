@@ -18,7 +18,7 @@ Status values: `open` · `in-design` · `designed` · `in-progress` · `done` ·
 | EPIC001-F3: Readout of an agent's last message | US-02 | — | open |
 | EPIC001-F4: Prompting | US-03 AC-1–AC-3, AC-6 | — | open |
 | EPIC001-F5: Answering agents' questions | US-06 | — | open |
-| EPIC001-F6: Organizing workspaces | US-04, US-03 AC-4/AC-5 | [DES-004](designs/DES-004-workspaces-by-voice.md) | in-design |
+| EPIC001-F6: Organizing workspaces | US-04, US-03 AC-4/AC-5 | [DES-004](designs/DES-004-workspaces-by-voice.md) | in-progress |
 | EPIC001-F7: Push alerts | US-07 | — | open |
 | EPIC001-F8: OAuth sign-in with a one-time code | US-08, US-05 AC-1/AC-2, NFR-01 | [DES-002](designs/DES-002-oauth.md) | in-progress |
 | EPIC001-F9: Neovim socket discovery | US-09 | [DES-003](designs/DES-003-nvim-socket-discovery.md) | in-progress |
@@ -41,7 +41,7 @@ Status values: `open` · `in-design` · `designed` · `in-progress` · `done` ·
 
 | Task | Status |
 |------|--------|
-| T1: Tool errors, target resolution and `list` | open |
+| T1: Tool errors, target resolution and `list` | in-progress |
 | T2: `create`, `rename` and `switch_to` | open |
 | T3: Generic confirmation codes and `close` | open |
 | T4: `start_agent`, `name_agent`, settings and server instructions | open |

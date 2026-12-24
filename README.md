@@ -23,9 +23,10 @@ Code and the Claude app, and signing clients out.
 
 ## Tools
 
-| Tool            | Description                                                  |
-| --------------- | ------------------------------------------------------------ |
-| `parrot_status` | Says whether Herdr is reachable, and how many agents it has. |
+| Tool            | Description                                                                                                 |
+| --------------- | ----------------------------------------------------------------------------------------------------------- |
+| `list`          | Lists the workspaces, tabs, panes and agents open in Herdr, or those of one `workspace` or one `tab` of it. |
+| `parrot_status` | Says whether Herdr is reachable, and how many agents it has.                                                |
 
 ## Development
 

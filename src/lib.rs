@@ -8,6 +8,7 @@ pub mod herdr;
 pub mod http;
 pub mod logging;
 pub mod mcp;
+pub mod names;
 pub mod nvim;
 pub mod oauth;
 pub mod speech;

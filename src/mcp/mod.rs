@@ -1,19 +1,23 @@
 //! The MCP handler: identity, instructions and tools.
 
+pub mod resolve;
 mod status;
 mod tool;
+mod workspace;
 
 use std::time::Duration;
 
 use rmcp::{
     ServerHandler,
+    handler::server::wrapper::Parameters,
     model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig},
     tool, tool_handler, tool_router,
 };
 
 use crate::herdr::HerdrClient;
 
-pub use tool::{ToolHerdr, ToolRunner};
+pub use tool::{ToolError, ToolHerdr, ToolRunner};
+use workspace::list::{self, ListInput};
 
 /// Sent to every client when it connects.
 const INSTRUCTIONS: &str = "\
@@ -48,6 +52,18 @@ impl Parrot {
     )]
     async fn parrot_status(&self) -> CallToolResult {
         self.tools.run("parrot_status", status::status).await
+    }
+
+    /// Lists what is open in Herdr.
+    #[tool(
+        description = "List Herdr's workspaces, tabs, panes and agents, with their names, ids and \
+                       agent status: everything, or one workspace, or one tab of a workspace",
+        annotations(read_only_hint = true)
+    )]
+    async fn list(&self, Parameters(input): Parameters<ListInput>) -> CallToolResult {
+        self.tools
+            .run("list", |herdr| list::list(herdr, input))
+            .await
     }
 }
 

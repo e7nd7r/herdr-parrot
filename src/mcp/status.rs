@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use super::ToolHerdr;
+use super::{ToolError, ToolHerdr};
 use crate::herdr::{HerdrError, MIN_PROTOCOL};
 
 #[derive(Deserialize)]
@@ -13,12 +13,13 @@ struct AgentList {
     agents: Vec<IgnoredAny>,
 }
 
-pub(super) async fn status(herdr: ToolHerdr) -> Result<String, HerdrError> {
+pub(super) async fn status(herdr: ToolHerdr) -> Result<String, ToolError> {
     let info = herdr.ping().await?;
     if info.protocol < MIN_PROTOCOL {
         return Err(HerdrError::UnsupportedProtocol {
             found: info.protocol,
-        });
+        }
+        .into());
     }
     let AgentList { agents } = herdr.call("agent.list", serde_json::json!({})).await?;
     let agents = match agents.len() {

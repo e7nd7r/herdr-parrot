@@ -4,6 +4,7 @@
 //! opens its own connection.
 
 mod error;
+mod snapshot;
 
 use std::{
     ffi::OsString,
@@ -25,6 +26,8 @@ use tokio::{
 };
 
 pub use error::HerdrError;
+pub(crate) use snapshot::is_workspace_id;
+pub use snapshot::{Agent, AgentStatus, Pane, Snapshot, Tab, Workspace, Worktree};
 
 /// The oldest protocol with every method Parrot uses.
 pub const MIN_PROTOCOL: u32 = 17;
@@ -154,6 +157,22 @@ impl HerdrClient {
         #[derive(Serialize)]
         struct NoParams {}
         self.call("ping", NoParams {}).await
+    }
+
+    /// Asks Herdr for everything open right now.
+    ///
+    /// # Errors
+    ///
+    /// As for [`call`](Self::call).
+    pub async fn snapshot(&self) -> Result<Snapshot, HerdrError> {
+        #[derive(Serialize)]
+        struct NoParams {}
+        #[derive(Deserialize)]
+        struct Reply {
+            snapshot: Snapshot,
+        }
+        let reply: Reply = self.call("session.snapshot", NoParams {}).await?;
+        Ok(reply.snapshot)
     }
 
     /// Writes one line and reads one line, newline included.

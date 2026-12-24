@@ -13,6 +13,9 @@ pub(crate) const TOO_LONG: &str = "That took too long, so I stopped waiting.";
 /// A request that changes something went out, but its outcome is unknown.
 pub(crate) const UNCONFIRMED: &str = "I sent it, but I don't have a confirmation yet.";
 
+/// `list` was given a tab without the workspace it is in.
+pub(crate) const WHICH_WORKSPACE_FOR_TAB: &str = "Which workspace is that tab in?";
+
 /// Something that can be said to the user in one sentence.
 pub trait Spoken {
     /// The sentence.

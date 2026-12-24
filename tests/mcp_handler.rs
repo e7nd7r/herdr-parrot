@@ -7,7 +7,7 @@ use std::{fs, io, os::unix::fs::PermissionsExt, time::Duration};
 use herdr_parrot::{
     Parrot,
     herdr::{HerdrClient, HerdrError},
-    mcp::{ToolHerdr, ToolRunner},
+    mcp::{ToolError, ToolHerdr, ToolRunner},
 };
 use rmcp::{
     RoleClient, ServerHandler, ServiceExt,
@@ -130,16 +130,16 @@ async fn initialize_reports_identity_and_instructions() {
 }
 
 #[tokio::test]
-async fn parrot_status_is_the_only_tool_and_is_declared_read_only() {
+async fn the_tools_that_change_nothing_are_declared_read_only() {
     let session = Session::start(Parrot::new(HerdrClient::new("/nonexistent"), GENEROUS)).await;
 
     let tools = session.client.list_all_tools().await.unwrap();
     let names: Vec<_> = tools.iter().map(|t| t.name.as_ref()).collect();
-    assert_eq!(names, ["parrot_status"]);
-    assert_eq!(
-        tools[0].annotations.as_ref().unwrap().read_only_hint,
-        Some(true)
-    );
+    assert_eq!(names, ["list", "parrot_status"]);
+    for tool in &tools {
+        let annotations = tool.annotations.as_ref().unwrap();
+        assert_eq!(annotations.read_only_hint, Some(true), "{}", tool.name);
+    }
 
     session.finish().await;
 }
@@ -298,7 +298,7 @@ async fn side_effect_call_that_fails_after_writing_is_unconfirmed() {
     let result = ToolRunner::new(client, GENEROUS)
         .run("prompt", async |herdr| {
             herdr.command::<_, Value>("agent.prompt", json!({})).await?;
-            Err(HerdrError::Io(io::ErrorKind::ConnectionReset.into()))
+            Err(HerdrError::Io(io::ErrorKind::ConnectionReset.into()).into())
         })
         .await;
     assert_spoken(&result, UNCONFIRMED, false);
@@ -335,7 +335,7 @@ async fn a_lookup_that_fails_before_the_side_effect_never_claims_it_was_sent() {
     // An earlier run's unconfirmed command must not colour the next run.
     let earlier = tools
         .run("prompt", async |herdr| {
-            herdr.command("agent.prompt", json!({})).await
+            Ok(herdr.command("agent.prompt", json!({})).await?)
         })
         .await;
     assert_spoken(&earlier, UNCONFIRMED, false);
@@ -350,5 +350,42 @@ async fn a_lookup_that_fails_before_the_side_effect_never_claims_it_was_sent() {
 
     let impatient = ToolRunner::new(client.with_timeout(GENEROUS), SHORT);
     let result = impatient.run("prompt", lookup_first).await;
+    assert_spoken(&result, TOO_LONG, true);
+}
+
+#[tokio::test]
+async fn a_refusal_is_said_as_it_is_even_after_a_command_went_out() {
+    const REFUSAL: &str = "I made the pane, but couldn't name it.";
+    let herdr = FakeHerdr::start(|_| Reply::Result(json!({}))).unwrap();
+    let tools = ToolRunner::new(HerdrClient::new(herdr.socket()), GENEROUS);
+
+    let before = tools
+        .run("prompt", async |_| Err(ToolError::Refused(REFUSAL.into())))
+        .await;
+    assert_spoken(&before, REFUSAL, true);
+    assert!(herdr.methods().is_empty());
+
+    let after = tools
+        .run("prompt", async |herdr| {
+            herdr.command::<_, Value>("agent.prompt", json!({})).await?;
+            Err(ToolError::Refused(REFUSAL.into()))
+        })
+        .await;
+    assert_spoken(&after, REFUSAL, true);
+    assert_eq!(herdr.methods(), ["agent.prompt"]);
+}
+
+#[tokio::test]
+async fn a_tool_with_its_own_deadline_ignores_the_usual_one() {
+    let slow = async |_| {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Ok("Done.".to_owned())
+    };
+    let impatient = ToolRunner::new(HerdrClient::new("/nonexistent"), SHORT);
+    let result = impatient.run_with_deadline("slow", GENEROUS, slow).await;
+    assert_spoken(&result, "Done.", false);
+
+    let patient = ToolRunner::new(HerdrClient::new("/nonexistent"), GENEROUS);
+    let result = patient.run_with_deadline("slow", SHORT, slow).await;
     assert_spoken(&result, TOO_LONG, true);
 }
