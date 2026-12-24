@@ -20,6 +20,7 @@ changelog:
   - 2026-12-23: DES-004 (draft) designs EPIC001-F6: US-04 and US-03 AC-4/AC-5 (agreed names move from F4 to F6)
   - 2026-12-23: US-10 "Arrange panes by voice" added for EPIC001-F10 (layout control split out of F6); Deferred narrowed to reordering workspaces and tabs, and saved layouts
   - 2026-12-23: DES-004 iteration 2 after owner review round 1: names resolve from Herdr on every call (ADR-007); US-03 and US-04 criteria unchanged
+  - 2026-12-23: DES-004 iterations 3 and 4 after blind reviews: explicit kinds, close previews that follow Herdr's rules (last pane closes the workspace, worktree groups), polled agent readiness; US-03 and US-04 criteria unchanged
 ---
 
 # PRD-001: Voice control for Herdr agents

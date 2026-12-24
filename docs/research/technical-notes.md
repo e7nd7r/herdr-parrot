@@ -135,20 +135,28 @@ agents.
 ## Spikes for workspaces by voice, Herdr 0.7.5 (2026-12-23)
 
 Run by the owner in an isolated session (`herdr --session prueba`), never in
-the working session, except the readiness note, which comes from the CLI
-help alone. They settle questions from DES-004.
+the working session. The notes marked "source" come from reading the
+[v0.7.5 source](https://github.com/herdrdev/herdr/tree/v0.7.5), with nothing
+run. They settle questions from DES-004.
 
-- **`agent.start` arguments reach the agent as argv, with no shell.**
+- **`agent.start` arguments are typed into the shell, each one quoted.**
   Command:
   `herdr agent start prueba --kind claude --pane <pane> -- --append-system-prompt 'hola; touch /tmp/parrot-inj $(touch /tmp/parrot-inj2)'`.
   Neither `/tmp/parrot-inj` nor `/tmp/parrot-inj2` was created, and the
   agent, asked about the end of its system prompt, quoted the whole string
-  literally. Arguments after `--` are passed to the executable as given, so
-  spaces, quotes and shell metacharacters are harmless.
-- **`agent.start` waits for readiness.** `herdr agent start --help`: "Success
-  means the expected agent was detected in the same terminal and is ready for
-  input"; `--timeout <MS>` waits for interactive readiness (default 30000, max
-  300000); the pane must be at its interactive shell prompt.
+  literally. Herdr types the command line into the pane's interactive shell
+  with each argument quoted, so spaces, quotes and shell metacharacters are
+  harmless. The shell still expands aliases and functions for the command
+  name (source: `interactive_unix_shell_command`), and Herdr refuses
+  arguments containing control characters.
+- **Only the CLI waits for readiness** (source). `herdr agent start --help`
+  says success means the agent is ready, but that wait is a loop in the CLI
+  (`wait_for_named_agent`). The socket's `agent.start` types the command and
+  answers at once with `launch_pending: true`. The CLI's rules: ready when
+  `interactive_ready` is true; failed when `launch_pending` is false and the
+  agent isn't ready, or when its name is gone. Readiness never comes before a
+  3 s settle delay, `blocked` counts as ready, and at `timeout_ms` Herdr
+  clears the agent's name.
 - **Labels work and persist.** `herdr workspace rename`, `herdr tab rename`
   and `herdr pane rename` all work. Each label shows as a `label` field in
   `workspace list`, `tab list` and `pane list`, and in the sidebar. After a
@@ -156,8 +164,22 @@ help alone. They settle questions from DES-004.
   labels were still there.
 - **Pane ids are numbered per workspace** (for example `wF:p4`), not per tab.
 - **Closing the last pane of a tab closes the tab.** If it was the
-  workspace's last tab, Herdr creates a new tab with one empty pane, so a
-  workspace is never empty. If other tabs remain, the tab just closes.
+  workspace's last tab, the workspace closes (source:
+  `Workspace::close_pane`). The new empty tab the spike saw came from Herdr
+  creating a fresh default workspace because the session had no other
+  (`ensure_default_workspace`), not from a replacement tab.
+- **A workspace's only tab cannot be closed** (source): `tab.close` answers
+  `tab_close_failed`, "cannot close the last tab in a workspace".
+- **Worktree groups** (source): `workspace.close` on a group's main checkout
+  also closes every linked-worktree workspace with the same `repo_key`, with
+  no extra confirmation.
+- **Unnamed tabs are labelled with their position** (source:
+  `tab_display_name`), not their stable `number`: after the second of three
+  tabs closes, the survivor has number 3 and label `"2"`.
+- **Workspace ids** (source: `generate_workspace_id`) are `w` followed by
+  characters from `123456789ABCDEFGHJKMNPQRSTVWXYZ0`.
+- **`pane.split` ratio** (source: `split_at`) is the share of the existing
+  pane, clamped to 0.1–0.9.
 
 ## Prior art
 

@@ -40,15 +40,16 @@ Later features will have other dangerous actions that need the same guard.
 Dangerous actions take two calls. The first does nothing and returns exactly
 what would happen, plus a code. Codes are random, single use, expire after
 about two minutes, and are bound to one action, one target and a fingerprint
-of what was described. For a close, the fingerprint is which panes and
-agents would close and their names, plus the effects the description
-mentioned on tabs (a tab that closes with its last pane, a replacement tab
-Herdr opens); agent status is left out, because the description already says
+of what was described. For a close, the fingerprint is a set of typed entries: which panes and
+agents would close and their names, in every workspace that closes, plus the
+effects the description mentioned (a tab that closes with its last pane, a
+workspace that closes with its last pane, the linked workspaces of a
+worktree group that close with its main checkout); agent status is left out, because the description already says
 what is working and a status flip changes nothing about the decision. Pending codes live in memory in the running server.
 On the second call Parrot spends the code, takes one fresh snapshot, finds
 the pending target by its id in it, and acts only if the fingerprint still
-matches (nothing appeared, disappeared or was renamed, and the tab effects
-are the same) and the call names that same target; otherwise it refuses and
+matches (nothing appeared, disappeared or was renamed, and the tab and
+workspace effects are the same) and the call names that same target; otherwise it refuses and
 the flow starts over.
 Pending codes are the only state Parrot keeps, and they are about pending
 actions, not about Herdr (ADR-007). The mechanism is generic: it knows actions, targets and
@@ -66,6 +67,9 @@ can act. It beats elicitation because it needs nothing from the transport.
 - It does not prove the user said yes: an assistant that ignores its
   instructions can send the code straight back. Approval by push notification
   for critical actions is a possible later step.
+- The description must follow Herdr's own rules for what a close takes with
+  it (last panes, worktree groups); an action Herdr refuses outright, such as
+  closing a workspace's only tab, gets no code at all.
 - Each dangerous action costs two round trips through the assistant.
 - A restart of `serve` drops pending codes; the user just asks again.
 - A small window remains between the re-check and the action.
