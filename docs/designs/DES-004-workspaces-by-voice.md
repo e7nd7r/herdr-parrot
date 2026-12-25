@@ -2,7 +2,7 @@
 title: "DES-004: Workspaces by voice — list, create, rename, switch to and close, start and name agents"
 date: 2026-12-23
 status: approved          # draft -> approved -> implemented (then never edited)
-iteration: 7              # bumped on each re-approval before implementation
+iteration: 8              # bumped on each re-approval before implementation
 author: Esteban Dorador
 tags: [design, herdr-parrot, mcp, workspaces, confirmation, agents]
 priority: high
@@ -23,6 +23,7 @@ changelog:
   - 2026-12-23 (v5): Blind review round 4, final. A worktree group is every workspace sharing the main checkout's `repo_key`, linked or not; a last-pane close is sent as `workspace.close` only for a group's main workspace; `agent.start` gets `timeout_ms: 60000` while Parrot still polls for 10 s; a refused `agent.start` is a partial outcome; a failed poll call is skipped; missing `launch_pending`/`interactive_ready` mean false; control characters per `char::is_control`; `serve` refuses deny entries with `=` or a bare `-`/`--`; the second close repeats the only-tab check; iteration-4 picks moved to Decisions
   - 2026-12-24 (v6): Approved. Owner decisions on the review of T2. Folders are confined to `workspace_roots` minus `workspace_denied`, canonicalized, and the default folder is checked like a given one; `max_panes` caps `create`; `percent` (integer, the new pane's share) replaces `ratio`; inputs that belong to another kind, and unknown kinds or directions, are refused in words, never as protocol errors; checks that need no Herdr call run first and the disk is checked last; failure sentences name their cause; every sentence lives in `speech`; unlabeled panes are said by what runs in them; echoed references are capped; tools implement a `Tool` trait with a `deadline()`, and a partial `create` is logged as its own outcome; one test file per tool, with fixtures recorded by a recipe; an item never clashes with its own name; the clause on taken labels in a new workspace is dropped
   - 2026-12-24 (v7): Owner decision: `create`, `rename` and `switch_to` declare `destructive_hint = false`
+  - 2026-12-25 (v8): Owner decisions on the second review of T2. One lock for `create` and `rename`, held from the snapshot to the last command, with a 10 s limit on the wait; inputs are checked before the lock and before Herdr, and one the tool does not know refuses the call; `create` gets the larger of the configured deadline and 15 s; a naming that was never sent is said as not done; blank names and references count as missing; invisible characters are replaced in echoed text; no home folder means no allowed folder; every refusal logs a reason; panics are logged first, then the process stops gracefully; recorded why a link may tell whether its target exists
 ---
 
 # DES-004: Workspaces by voice — list, create, rename, switch to and close, start and name agents
@@ -319,9 +320,11 @@ list is best effort and cannot see shell aliases.
 ### `ToolRunner` (changed; revises DES-001's contract)
 `run` takes a `Tool` and returns its worded result. A tool fails with a
 `ToolError`, so it can refuse in its own words. A refusal is definite: it is
-never reported as "I sent it". A tool may have its own deadline (`create`
-15 s, `start_agent` 21 s) and may report a partial outcome, which is logged
-as such. → Contracts → `ToolError`
+never reported as "I sent it". A tool may have its own deadline (`create` at
+least 15 s, `start_agent` 21 s) and may report a partial outcome, which is
+logged as such. It checks a tool's inputs before anything else, and runs
+`create` and `rename` one at a time. → Contracts → `ToolError`, One change at
+a time
 
 ### `mcp` (changed)
 Combines the routers of its modules on `Parrot`: each module registers its
@@ -381,9 +384,10 @@ pub enum ToolError {
     #[error(transparent)]
     Herdr(#[from] HerdrError),
     /// The tool refused, in a sentence ready to say. Definite: nothing more
-    /// was or will be sent for this call.
-    #[error("{0}")]
-    Refused(String),
+    /// was or will be sent for this call. `reason` is a few fixed words for the
+    /// log, such as "name taken".
+    #[error("{sentence}")]
+    Refused { reason: &'static str, sentence: String },
 }
 
 /// What a tool that did not fail achieved, in a sentence ready to say.
@@ -397,11 +401,20 @@ pub enum Done {
 /// One tool: its name, its deadline and what it does.
 pub trait Tool {
     const NAME: &'static str;
+    /// Whether no other such tool may run meanwhile (`create` and `rename`).
+    const ONE_AT_A_TIME: bool = false;
+    /// The inputs once checked.
+    type Request: Send;
 
-    /// How long it may take. `usual` is the configured deadline.
+    /// How long it may take once it is its turn. `usual` is the configured
+    /// deadline.
     fn deadline(&self, usual: Duration) -> Duration { usual }
 
-    fn run(self, herdr: ToolHerdr) -> impl Future<Output = Result<Done, ToolError>> + Send;
+    /// Checks the inputs alone, before anything else.
+    fn check(&self) -> Result<Self::Request, ToolError>;
+
+    fn run(self, request: Self::Request, herdr: ToolHerdr)
+        -> impl Future<Output = Result<Done, ToolError>> + Send;
 }
 
 impl ToolRunner {
@@ -419,12 +432,43 @@ impl ToolRunner {
 - `Err(ToolError::Herdr(e))`: exactly DES-001's rules, including "I sent it,
   but I don't have a confirmation yet" for an unknown outcome after a command
   started.
-- `Err(ToolError::Refused(text))`: an `isError` result with `text`, logged
-  with outcome `refused`, whatever `command_started` says. A body that
+- `Err(ToolError::Refused { reason, sentence })`: an `isError` result with
+  `sentence`, logged with outcome `refused` and the `reason` (the sentence is
+  not logged, because it can repeat text from outside), whatever `command_started` says. A body that
   refuses after a command went out has already accounted for that command in
   its sentence.
 - `?` on a `HerdrError` still works through `From`. `parrot_status` says what
   it said before.
+
+### One change at a time
+
+Calls run concurrently, so two could both see that a name is free, or that
+there is room for one more pane, and both act on it. One lock, shared by every
+request, prevents that:
+
+- `create` and `rename` hold it from before the snapshot until their last
+  command. Every check that needs Herdr's state or the disk, and the change
+  that relies on it, happen under the same hold.
+- The function that takes the lock also releases it, and never hands it out.
+  The lock is not reentrant, so nothing that runs under it may ask for it.
+- `list`, `switch_to` and `parrot_status` do not take it.
+- The wait does not count against the tool's deadline, which starts once the
+  lock is held; otherwise a call could be cut off half-way through creating
+  something.
+- The wait is at most 10 s. Then the call is refused with nothing sent:
+  "Parrot is busy with another change, so I did nothing. Try again in a
+  moment."
+
+One lock per workspace would not do, because the pane cap and workspace names
+belong to the whole session.
+
+### Panics
+
+Every panic goes to the log, whether or not something catches it, even when it
+happens while the log is being written. If the server cannot go on, it logs
+that first, then ends as it does on SIGTERM: no new connections, 5 s for the
+requests in flight, the control socket removed. The process then exits with an
+error, so launchd starts it again.
 
 ### Tools
 
@@ -440,7 +484,7 @@ field next to it (`kind` with `target`, `in_kind` with `in`).
 | Tool | Inputs | Changes Herdr | Returns |
 |------|--------|---------------|---------|
 | `list` | `workspace?`, `tab?` (needs `workspace`) | no | Every workspace, tab, pane and agent with its label or name, id and agent status; narrowed to one workspace, or one tab of it |
-| `create` | `kind` (`workspace`\|`tab`\|`pane`), `name`; workspace: `path`; tab: `workspace`, `path?`, `pane_name?`; pane: `workspace`, `in_kind` (`tab`\|`pane`), `in`, `path?`, `direction?` (`right`\|`down`), `percent?` | yes | "Created tab tests in pergamini." or a partial outcome. Own deadline: 15 s |
+| `create` | `kind` (`workspace`\|`tab`\|`pane`), `name`; workspace: `path`; tab: `workspace`, `path?`, `pane_name?`; pane: `workspace`, `in_kind` (`tab`\|`pane`), `in`, `path?`, `direction?` (`right`\|`down`), `percent?` | yes | "Created tab tests in pergamini." or a partial outcome. Own deadline: at least 15 s |
 | `rename` | `kind` (`workspace`\|`tab`\|`pane`), `target`, `new_name`, `workspace` (unless kind is workspace) | yes | "Renamed tab tests to checks." |
 | `switch_to` | `kind` (`workspace`\|`tab`\|`pane`\|`agent`), `target`, `workspace` (unless kind is workspace) | yes | "Pergamini is in front." |
 | `close` | `kind` (`workspace`\|`tab`\|`pane`), `target`, `workspace` (unless kind is workspace), `confirmation?` | only with a valid code | First call: preview plus code (or, for a workspace's only tab, an offer to close the workspace instead, with no code). Second call: "Closed tab tests in pergamini." |
@@ -461,8 +505,17 @@ workspace or pane, `workspace` when the kind is workspace), `rename` and
 `switch_to`. An unknown kind or direction, or a value of the wrong type, is
 refused in words as well (Results).
 
-Checks that need no Herdr call run before the ones that do. The disk is
-checked last (Folders).
+An input the tool does not know at all refuses the whole call, by name:
+"create doesn't take cwd." This holds for `list`, `create`, `rename` and
+`switch_to`, even when the extra input is harmless: a refusal is better than a
+success for something other than what was asked. Their schemas list the known
+inputs and say `additionalProperties: false`.
+
+The order is fixed. First every check on the inputs themselves (unknown,
+missing, wrong type, not taken by that kind, bad name or path text), before
+the lock and before Herdr is asked anything. Then, under the lock for `create`
+and `rename`, the checks that need Herdr's state, and last the disk (Folders).
+Only when all of them pass is the first command sent.
 
 `workspace` is required on every tool that acts inside a workspace. There is
 no fallback to the focused workspace: a voice user cannot see which one that
@@ -485,6 +538,9 @@ pub fn validate_workspace(name: &str) -> Result<(), NameError>;
 pub enum NameError { Empty, BadStart, BadCharacter, TooLong, LooksLikeId }
 ```
 
+Nothing is created or renamed without a name, even though Herdr allows it: a
+missing, empty or blank one is refused with the other input checks.
+
 Parrot validates and never rewrites a name. A new name that does not match
 is refused: "Names use lowercase letters, digits, hyphens and underscores,
 start with a letter, and have at most 32 characters, like pergamini-logs."
@@ -495,7 +551,8 @@ after the user agrees (Server instructions).
 Existing things are referred to by their exact name as `list` shows it,
 which may not follow the format: a label made by hand or derived by Herdr
 from a folder can hold spaces and capitals. References are never validated
-against the format, only matched.
+against the format, only matched. An empty or blank reference counts as
+missing.
 
 **Names and ids never clash.** Tab and pane ids contain `:`, which new names
 cannot. Workspace ids are bare: `w` followed by characters from
@@ -624,7 +681,8 @@ Parrot always sends `cwd`; it never relies on Herdr's `new_cwd` setting.
 - **Where things may start**: in `workspace_roots` and what is under them,
   except `workspace_denied` and what is under those (Settings). A denied
   folder wins over a root. Both lists are resolved at each check, so a folder
-  created or relinked later is still covered.
+  created or relinked later, or written through a link, is still covered.
+  Without a home folder the default allows nothing.
 - **Given folder** (`path`): a leading `~` means the home folder. `~name`,
   another user's home, is not supported: "Use ~ alone for your home folder."
 - **Checks on the text**, before any Herdr call and without echoing the
@@ -640,7 +698,11 @@ Parrot always sends `cwd`; it never relies on Herdr's `new_cwd` setting.
   is what is used.
 - **Outside**: a path outside the roots, or denied, gets one fixed sentence,
   "I can't use that folder; it's outside the ones Parrot may open things
-  in.", whether or not it exists.
+  in.", whether or not it exists. One exception is accepted: a link inside the
+  roots tells whether its outside target exists, because a dangling one is
+  said to be missing. Hiding it would protect nothing, since whoever holds the
+  token can already open a pane and look around the whole system, and would
+  make the sentence less clear.
 - **Disk errors name their cause**: it doesn't exist, or is not a directory
   ("There's no folder called pergamini under repos.", spoken by its last two
   components); Parrot has no permission, which includes a macOS privacy
@@ -681,9 +743,11 @@ Parrot always sends `cwd`; it never relies on Herdr's `new_cwd` setting.
 - **Pane cap**: when the snapshot already holds `max_panes` panes, nothing
   is created: "There are already 128 panes; close some first." Each pane
   takes a pseudo-terminal, of which macOS allows 511 in all.
-- `create` runs with its own 15 s deadline: a new
+- `create`'s deadline is the larger of `tool_deadline_secs` and 15 s: a new
   workspace takes four Herdr calls (snapshot, create, two renames), which
   can exceed 10 s, and the partial outcome must not be lost to a deadline.
+  When the configured value is below 15 s, `serve` logs a warning that
+  `create` gets 15 s.
 - New items are created with `focus: false`, so the assistant never steals
   focus from the owner working in the same session; `switch_to` brings them
   forward.
@@ -691,7 +755,7 @@ Parrot always sends `cwd`; it never relies on Herdr's `new_cwd` setting.
   follow. If a rename fails after the item exists, the result says what
   exists, not a plain failure, so the assistant does not retry and make a
   second one:
-  - refused by Herdr: "I made tab tests in pergamini, but couldn't name its first
+  - refused by Herdr, or never sent because the connection failed: "I made tab tests in pergamini, but couldn't name its first
     pane."; "I made the pane next to api, but couldn't name it runner."
   - Herdr gone: "I made tab tests in pergamini, but Herdr stopped responding
     before I could name its first pane."
@@ -699,13 +763,13 @@ Parrot always sends `cwd`; it never relies on Herdr's `new_cwd` setting.
     was sent, but I don't have a confirmation yet."
   These are success results (not `isError`), since the item was made, and are
   logged as partial. Each failed naming is also logged with its method, the
-  id, the label and what it was for.
+  id, the label, what it was for, whether it may have worked, and the cause.
 
 ### `rename`
 
 Validates `new_name` (`validate_workspace` for kind workspace), so a bad name
-is refused without asking Herdr for anything; then takes the snapshot,
-resolves `target` as kind `kind`, checks uniqueness in scope, and sends
+is refused without asking Herdr for anything; then, one call at a time, takes
+the snapshot, resolves `target` as kind `kind`, checks uniqueness in scope, and sends
 `workspace.rename`, `tab.rename` or `pane.rename`. Agents are named with
 `name_agent`, never here, and the refusal says so.
 
@@ -1041,7 +1105,9 @@ are successes. The rules:
 - Items without a label are said by their kind and context (Unlabeled
   entities).
 - Everything echoed from the input (`target`, `in`, `workspace`, path
-  components) is cut at 64 characters, then "…".
+  components, the name of an unknown input) is cut at 64 characters, then "…".
+  Control characters, line and paragraph separators and format characters,
+  such as U+2028 and U+202E, are replaced with spaces.
 
 
 | Case | Text | Kind |
@@ -1052,6 +1118,8 @@ are successes. The rules:
 | `list` with `tab` but no `workspace` | "Which workspace is that tab in?" | refused |
 | other missing input for the kind (`path`, `target`, …) | "I need the {input} for that." | refused |
 | input of another kind | "A tab doesn't take a percent." | refused |
+| input the tool does not know | "create doesn't take cwd." | refused |
+| another change took over 10 s | "Parrot is busy with another change, so I did nothing. Try again in a moment." | refused |
 | unknown kind or direction | The valid values: "Kind can be workspace, tab or pane."; "Direction can be right or down." | refused |
 | `rename` of an agent | "Agents are named with name_agent, not rename." | refused |
 | missing, bad, outside or unreadable folder, unknown workspace folder | as in Folders | refused |
@@ -1283,7 +1351,12 @@ Unit tests stay next to the code they test, in each source file.
   `in` or `in_kind`, an input of another kind, and an unknown kind or
   direction are refused in words; renaming an item to its own name works; a rename failing after the item was
   made gives the partial outcome, also when the Herdr calls are slow, within
-  `create`'s 15 s deadline; every tool answers within its deadline when each
+  `create`'s deadline, which is the larger of the configured one and 15 s; a
+  naming that was never sent is not said to be sent; an unknown input next to
+  valid ones is refused in words and Herdr receives nothing; parallel `create`
+  calls never pass `max_panes` nor repeat a name, of two parallel `rename`
+  calls to one name only one succeeds, and a call that waits over 10 s sends
+  nothing; every tool answers within its deadline when each
   Herdr call takes the longest its timeout allows; `switch_to` an agent with no name sends
   `agent.focus` with its pane id; manual check on live Herdr: each item
   appears, is renamed and comes to the front, a new tab or pane starts in
@@ -1358,7 +1431,9 @@ Unit tests stay next to the code they test, in each source file.
 | Result size cap (NFR-03)? | None in this design; NFR-03 stays open | Pagination is a possible future feature if size becomes a real problem. |
 | Tool shape? | Seven verb tools with a `kind` parameter | Fewer tools than one per action and kind; clearer schemas than one `manage` tool. |
 | How do tools refuse? | `ToolError { Herdr, Refused }`; a refusal is definite, never "I sent it"; revises DES-001's `ToolRunner` contract | Misses, collisions and invalid names are neither successes nor Herdr errors. |
-| Tool deadlines? | Default 10 s; `create` 15 s; `start_agent` 21 s, each from its `Tool::deadline` | Each covers its worst case, so a deadline never fires mid-way and loses a partial outcome. |
+| Calls at the same time? | One lock for `create` and `rename`, from the snapshot to the last command; the wait has its own 10 s limit | Otherwise several calls pass the same check. A lock per workspace misses the session-wide rules; a queue that tracks pending operations is more than this needs. |
+| Inputs a tool does not know? | The whole call is refused, by name, before anything else | Ignoring them reports success for something else. |
+| Tool deadlines? | Default 10 s; `create` the larger of that and 15 s; `start_agent` 21 s, each from its `Tool::deadline` | Each covers its worst case, so a deadline never fires mid-way and loses a partial outcome. |
 | Where do names and ids live? | In Herdr only; read fresh on every call; Parrot stores no names, ids or layout | Labels survive restarts, ids change, and a copy drifts when the owner edits by hand. → ADR-007 |
 | Is the kind of a reference inferred? | Never; every reference names its kind (`kind`, `in_kind`, or a field named after the kind) | A tab and its first pane often share a label. |
 | How are targets resolved? | Within the given kind: label, then Herdr id, then (panes only, when an agent runs there) the agent's name | Names are the normal way; ids disambiguate. |
@@ -1376,6 +1451,7 @@ Unit tests stay next to the code they test, in each source file.
 | What does `list` return? | Everything with statuses, optional `workspace` and `tab` filters; no counting in Parrot | The assistant summarizes when it speaks. |
 | Where does a new workspace live? | An explicit `path` the user says; `~` expanded; must then be absolute, exist and be inside the allowed roots | No guessing; Parrot and Herdr run in different folders, so relative paths are ambiguous. |
 | Folder of new tabs, panes and agents? | Always sent: `path`, else the `cwd` of the workspace's first pane, through the same checks; refused if that is unknown or fails them | Herdr's `new_cwd` setting may pick another folder, and Herdr reports none for the workspace itself; better to ask than guess. |
+| A link that tells whether its outside target exists? | Accepted, with clear sentences | Whoever holds the token can already browse the system from a pane. |
 | Which folders are allowed? | `workspace_roots` (default the home folder) minus `workspace_denied` (default `~/.ssh`); canonicalized, and the canonical path is sent | A shell acts on the folder it starts in; what was checked must be what is used. |
 | When is the disk checked? | Last, after everything Herdr can answer | A call that could create nothing must not tell which folders exist. |
 | How many panes? | `create` refuses at `max_panes`, default 128 | A looping client could use up macOS's 511 pseudo-terminals. |
