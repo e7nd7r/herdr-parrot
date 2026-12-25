@@ -8,16 +8,19 @@ use std::{
     fs, io,
     os::unix::fs::{PermissionsExt, symlink},
     sync::Once,
+    time::Duration,
 };
 
 use common::{
     NAME_RULE, REFUSED, Stub, UNCONFIRMED, assert_answers_within_its_deadline,
-    assert_refuses_unknown_inputs, assert_says, assert_schema, garbled, new_ids, running, said,
-    with,
+    assert_only_one_succeeded, assert_refuses_unknown_inputs, assert_says, assert_schema, call,
+    call_at_once, garbled, new_ids, running, said, with,
 };
-use herdr_parrot::herdr::HerdrClient;
+use herdr_parrot::{Parrot, herdr::HerdrClient};
+use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 use support::fake_herdr::Reply;
+use tokio::{task::JoinHandle, time::Instant};
 
 const OUTSIDE: &str = "I can't use that folder; it's outside the ones Parrot may open things in.";
 
@@ -455,6 +458,110 @@ async fn create_answers_within_its_deadline_however_slow_herdr_is() {
         "Created pane shell in pergamini.",
     )
     .await;
+}
+
+// Calls at the same time
+
+#[tokio::test]
+async fn calls_at_once_never_pass_the_pane_limit() {
+    let mut stub = Stub::remembering();
+    let client = HerdrClient::new(stub.herdr.socket());
+    let open = client.snapshot().await.unwrap().panes.len();
+    let limit = open + 2;
+    stub.policy.max_panes = limit;
+    let calls = (0..8).map(|n| new_pane(json!({ "name": format!("shell-{n}") })));
+    let results = call_at_once(&stub.parrot(), "create", calls).await;
+
+    let refusal = format!("There are already {limit} panes; close some first.");
+    let refused = results.iter().filter(|r| said(r) == refusal).count();
+    assert_eq!(refused, 6, "{results:?}");
+    assert_eq!(client.snapshot().await.unwrap().panes.len(), limit);
+}
+
+#[tokio::test]
+async fn calls_at_once_never_repeat_a_name() {
+    for (kind, refusal) in [
+        ("workspace", "There's already a workspace called blog."),
+        ("tab", "There's already a tab called checks in pergamini."),
+        ("pane", "There's already a pane called shell in pergamini."),
+    ] {
+        let stub = Stub::remembering();
+        let arguments = match kind {
+            "workspace" => new_workspace(&stub, json!({})),
+            "tab" => new_tab(json!({})),
+            _ => new_pane(json!({})),
+        };
+        let calls = vec![arguments; 4];
+        let results = call_at_once(&stub.parrot(), "create", calls).await;
+        assert_only_one_succeeded(&results, refusal);
+    }
+}
+
+/// Starts creating a workspace, which takes four calls to Herdr, and returns
+/// once the first arrived.
+async fn start_creating(stub: &Stub, parrot: &Parrot) -> JoinHandle<CallToolResult> {
+    let arguments = new_workspace(stub, json!({}));
+    let creating = tokio::spawn(call(parrot.clone(), "create", arguments));
+    while stub.herdr.methods().is_empty() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    creating
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_waits_too_long_for_its_turn_sends_nothing() {
+    let stub = Stub::slowest();
+    let parrot = stub.parrot();
+    let creating = start_creating(&stub, &parrot).await;
+    let started = Instant::now();
+    let result = call(parrot, "create", new_tab(json!({}))).await;
+    assert_says(
+        &result,
+        "Parrot is busy with another change, so I did nothing. Try again in a moment.",
+        true,
+    );
+    assert_eq!(started.elapsed().as_secs(), 10);
+    assert_says(&creating.await.unwrap(), "Created workspace blog.", false);
+    assert_eq!(
+        stub.herdr.methods(),
+        [
+            "session.snapshot",
+            "workspace.create",
+            "tab.rename",
+            "pane.rename"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_its_turn_does_not_count_against_the_deadline() {
+    let stub = Stub::slowest();
+    let started = Instant::now();
+    let calls = ["one", "two"].map(|name| new_tab(json!({ "name": name })));
+    for result in call_at_once(&stub.parrot(), "create", calls).await {
+        assert_eq!(result.is_error, Some(false), "{result:?}");
+        assert!(said(&result).starts_with("Created tab "), "{result:?}");
+    }
+    // Longer than either call may take.
+    assert!(started.elapsed() > Duration::from_secs(15));
+}
+
+#[tokio::test(start_paused = true)]
+async fn tools_that_create_and_rename_nothing_do_not_wait() {
+    let stub = Stub::slowest();
+    let parrot = stub.parrot();
+    let creating = start_creating(&stub, &parrot).await;
+    let focus = json!({ "kind": "workspace", "target": "pergamini" });
+    let (list, focus, status) = tokio::join!(
+        call(parrot.clone(), "list", json!({})),
+        call(parrot.clone(), "switch_to", focus),
+        call(parrot.clone(), "parrot_status", json!({})),
+    );
+    for result in [list, focus, status] {
+        assert_eq!(result.is_error, Some(false), "{result:?}");
+    }
+    assert!(!creating.is_finished());
+    assert_says(&creating.await.unwrap(), "Created workspace blog.", false);
 }
 
 // Inputs

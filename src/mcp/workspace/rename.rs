@@ -101,6 +101,7 @@ impl RenameRequest {
 
 impl Tool for RenameInput {
     const NAME: &'static str = "rename";
+    const ONE_AT_A_TIME: bool = true;
 
     type Request = RenameRequest;
 

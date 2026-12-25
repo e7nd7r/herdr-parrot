@@ -26,6 +26,7 @@ pub(super) struct Create {
 
 impl Tool for Create {
     const NAME: &'static str = "create";
+    const ONE_AT_A_TIME: bool = true;
 
     /// Longer than the four Herdr calls of a new workspace can take together:
     /// running out of time after the first command would lose what was made.

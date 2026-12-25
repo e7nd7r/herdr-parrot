@@ -20,6 +20,10 @@ pub(crate) const TOO_LONG: &str = "That took too long, so I stopped waiting.";
 /// A request that changes something went out, but its outcome is unknown.
 pub(crate) const UNCONFIRMED: &str = "I sent it, but I don't have a confirmation yet.";
 
+/// Another call was changing something for too long.
+pub(crate) const BUSY: &str =
+    "Parrot is busy with another change, so I did nothing. Try again in a moment.";
+
 /// `list` found nothing at all.
 pub(crate) const NO_WORKSPACES: &str = "Herdr has no workspaces.";
 

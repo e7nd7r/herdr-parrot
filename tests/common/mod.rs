@@ -9,6 +9,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -110,7 +111,7 @@ impl Stub {
         special: [(&'static str, Reply); N],
     ) -> Self {
         let special = BTreeMap::from(special);
-        Self::start(change, move |method, usual| {
+        Self::start(change, move |method, _, usual| {
             special.get(method).cloned().unwrap_or(Reply::Result(usual))
         })
     }
@@ -120,7 +121,7 @@ impl Stub {
     pub fn watched(seen: impl Fn(&str) + Send + Sync + 'static) -> Self {
         Self::start(
             |_| (),
-            move |method, usual| {
+            move |method, _, usual| {
                 seen(method);
                 Reply::Result(usual)
             },
@@ -132,12 +133,29 @@ impl Stub {
         let wait = DEFAULT_TIMEOUT
             .checked_sub(Duration::from_millis(1))
             .unwrap();
-        Self::start(|_| (), move |_, usual| Reply::Slow(wait, usual))
+        Self::start(|_| (), move |_, _, usual| Reply::Slow(wait, usual))
+    }
+
+    /// A Herdr whose snapshot shows what was created and renamed before.
+    pub fn remembering() -> Self {
+        let latest = Mutex::new(None);
+        Self::start(
+            |_| (),
+            move |method, params, usual| {
+                let mut latest = latest.lock().unwrap();
+                if method == "session.snapshot" {
+                    return Reply::Result(latest.get_or_insert(usual).clone());
+                }
+                // Parrot always takes a snapshot first.
+                let snapshot = &mut latest.as_mut().unwrap()["snapshot"];
+                Reply::Result(carry_out(snapshot, method, params, usual))
+            },
+        )
     }
 
     fn start(
         change: impl FnOnce(&mut Value),
-        reply: impl Fn(&str, Value) -> Reply + Send + Sync + 'static,
+        reply: impl Fn(&str, &Value, Value) -> Reply + Send + Sync + 'static,
     ) -> Self {
         let home = TempDir::new().unwrap();
         // Parrot sends canonical paths, and the temporary folder can be a link.
@@ -155,7 +173,7 @@ impl Stub {
                 "session.snapshot" => snapshot.clone(),
                 _ => recorded(method),
             };
-            reply(method, usual)
+            reply(method, &request["params"], usual)
         })
         .unwrap();
         let policy = WorkspacePolicy {
@@ -192,9 +210,17 @@ impl Stub {
         tool: &'static str,
         arguments: Value,
     ) -> CallToolResult {
+        call(self.parrot_through(client), tool, arguments).await
+    }
+
+    /// A Parrot for several calls, as the server's requests share one.
+    pub fn parrot(&self) -> Parrot {
+        self.parrot_through(HerdrClient::new(self.herdr.socket()))
+    }
+
+    fn parrot_through(&self, client: HerdrClient) -> Parrot {
         let usual = Duration::from_secs(Settings::default().tool_deadline_secs);
-        let parrot = Parrot::with_policy(client, usual, self.policy.clone());
-        call(parrot, tool, arguments).await
+        Parrot::with_policy(client, usual, self.policy.clone())
     }
 
     /// The requests that change something, in order.
@@ -227,6 +253,82 @@ impl Stub {
         assert_eq!(said(&result), text, "{tool} {arguments}");
         assert_eq!(result.is_error, Some(true), "{tool} {arguments}");
         self.assert_sent([]);
+    }
+}
+
+/// Makes the change `method` asks for in `snapshot`, and returns `reply` with
+/// the ids of what is new.
+fn carry_out(snapshot: &mut Value, method: &str, params: &Value, mut reply: Value) -> Value {
+    if let Some(kind) = method.strip_suffix(".rename") {
+        let id = format!("{kind}_id");
+        let all = snapshot[format!("{kind}s")].as_array_mut().unwrap();
+        let renamed = all.iter_mut().find(|one| one[&id] == params[&id]).unwrap();
+        renamed["label"] = params["label"].clone();
+        return reply;
+    }
+    // Far from the recorded ids.
+    let number = 100 + snapshot["panes"].as_array().unwrap().len();
+    let mut add = |kind: &str, item: Value| {
+        let all = snapshot[kind].as_array_mut().unwrap();
+        all.push(item);
+    };
+    let (label, cwd) = (&params["label"], &params["cwd"]);
+    let workspace = match method {
+        "workspace.create" => {
+            let id = json!(format!("w{number}"));
+            add("workspaces", json!({ "workspace_id": id, "label": label }));
+            id
+        }
+        // Everything the tests split is in the first workspace.
+        _ => json!("w1"),
+    };
+    let tab = if method == "pane.split" {
+        json!("w1:t1")
+    } else {
+        let id = json!(format!("w1:t{number}"));
+        let tab = json!({ "tab_id": id, "workspace_id": workspace, "label": label });
+        add("tabs", tab);
+        reply["tab"]["tab_id"] = id.clone();
+        id
+    };
+    let pane = json!(format!("w1:p{number}"));
+    add(
+        "panes",
+        json!({ "pane_id": pane, "tab_id": tab, "workspace_id": workspace, "cwd": cwd }),
+    );
+    let place = if method == "pane.split" {
+        "pane"
+    } else {
+        "root_pane"
+    };
+    reply[place]["pane_id"] = pane;
+    reply
+}
+
+/// Makes every call at once, to one Parrot.
+pub async fn call_at_once(
+    parrot: &Parrot,
+    tool: &'static str,
+    calls: impl IntoIterator<Item = Value>,
+) -> Vec<CallToolResult> {
+    let calls: Vec<_> = calls
+        .into_iter()
+        .map(|arguments| tokio::spawn(call(parrot.clone(), tool, arguments)))
+        .collect();
+    let mut results = Vec::new();
+    for call in calls {
+        results.push(call.await.unwrap());
+    }
+    results
+}
+
+/// Requires one call to have succeeded and the others to say `refusal`.
+#[track_caller]
+pub fn assert_only_one_succeeded(results: &[CallToolResult], refusal: &str) {
+    let (done, refused): (Vec<_>, Vec<_>) = results.iter().partition(|r| r.is_error == Some(false));
+    assert_eq!(done.len(), 1, "{results:?}");
+    for result in refused {
+        assert_says(result, refusal, true);
     }
 }
 

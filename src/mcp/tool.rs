@@ -10,7 +10,10 @@ use std::{
 
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::time::timeout;
+use tokio::{
+    sync::Mutex,
+    time::{error::Elapsed, timeout},
+};
 
 use super::resolve::Unresolved;
 use crate::{
@@ -18,6 +21,9 @@ use crate::{
     names::NameError,
     speech,
 };
+
+/// Longest a call waits for its turn to change something.
+const TURN_LIMIT: Duration = Duration::from_secs(10);
 
 /// Why a tool did not succeed.
 #[derive(Debug, thiserror::Error)]
@@ -83,10 +89,15 @@ pub trait Tool: Send {
     /// The name in the log.
     const NAME: &'static str;
 
+    /// Whether no other such tool may run meanwhile. Needed when a change relies
+    /// on what a snapshot showed, such as a free name: another call could
+    /// invalidate it in between.
+    const ONE_AT_A_TIME: bool = false;
+
     /// The inputs once checked.
     type Request: Send;
 
-    /// Longest this call may take. `usual` is the configured limit; a tool
+    /// Longest this call may take, not counting the wait for its turn. `usual` is the configured limit; a tool
     /// overrides this when its Herdr calls can add up to more, because running
     /// out of time after a command loses what the command did.
     fn deadline(&self, usual: Duration) -> Duration {
@@ -117,6 +128,8 @@ pub trait Tool: Send {
 pub struct ToolRunner {
     herdr: HerdrClient,
     deadline: Duration,
+    /// Held by the one call that is changing something; clones share it.
+    changing: Arc<Mutex<()>>,
 }
 
 /// Herdr as seen by one run of one tool.
@@ -211,7 +224,11 @@ impl ToolRunner {
     /// Runs tools against `herdr`, each within `deadline` unless it has its own.
     #[must_use]
     pub fn new(herdr: HerdrClient, deadline: Duration) -> Self {
-        Self { herdr, deadline }
+        Self {
+            herdr,
+            deadline,
+            changing: Arc::default(),
+        }
     }
 
     /// Runs one tool within its deadline, logs its outcome and words the result.
@@ -229,6 +246,7 @@ impl ToolRunner {
             command_started: Arc::clone(&command_started),
         };
         let result = match tool.check() {
+            Ok(request) if T::ONE_AT_A_TIME => self.alone(deadline, tool.run(request, herdr)).await,
             Ok(request) => timeout(deadline, tool.run(request, herdr)).await,
             Err(refusal) => Ok(Err(refusal)),
         };
@@ -266,5 +284,23 @@ impl ToolRunner {
             "tool call"
         );
         reply
+    }
+
+    /// Runs `work` within `deadline` while no other call is in here, so what it
+    /// checks still holds when it acts on it.
+    ///
+    /// The lock is taken and released here and never handed out. It is not
+    /// reentrant: `work` waiting for it would wait for itself.
+    async fn alone(
+        &self,
+        deadline: Duration,
+        work: impl Future<Output = Result<Done, ToolError>>,
+    ) -> Result<Result<Done, ToolError>, Elapsed> {
+        let Ok(_turn) = timeout(TURN_LIMIT, self.changing.lock()).await else {
+            return Ok(Err(ToolError::refused("busy", speech::BUSY)));
+        };
+        // The deadline starts only now: a long wait would otherwise leave too
+        // little time, and cut the call off half-way through a change.
+        timeout(deadline, work).await
     }
 }

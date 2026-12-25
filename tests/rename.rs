@@ -4,8 +4,9 @@ mod common;
 mod support;
 
 use common::{
-    NAME_RULE, Stub, UNCONFIRMED, assert_answers_within_its_deadline,
-    assert_refuses_unknown_inputs, assert_says, assert_schema, garbled, running, with,
+    NAME_RULE, Stub, UNCONFIRMED, assert_answers_within_its_deadline, assert_only_one_succeeded,
+    assert_refuses_unknown_inputs, assert_says, assert_schema, call_at_once, garbled, running,
+    with,
 };
 use serde_json::{Value, json};
 
@@ -157,6 +158,16 @@ async fn a_bad_or_taken_new_name_renames_nothing() {
     ] {
         stub.assert_refuses("rename", arguments, text).await;
     }
+}
+
+#[tokio::test]
+async fn of_two_calls_at_once_only_one_gets_the_name() {
+    let stub = Stub::remembering();
+    let calls = ["editor", "tests"].map(|tab| rename("tab", tab, "checks"));
+    let results = call_at_once(&stub.parrot(), "rename", calls).await;
+    let refusal = "There's already a tab called checks in pergamini.";
+    assert_only_one_succeeded(&results, refusal);
+    assert_eq!(stub.commands().len(), 1);
 }
 
 #[tokio::test]
