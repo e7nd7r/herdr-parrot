@@ -47,7 +47,7 @@ allowed_hosts = []
 # there, so list only hosts you trust.
 oauth_client_hosts = ["claude.ai", "claude.com"]
 
-# Longest a tool may take, in seconds. Creating something gets at least 15.
+# Time limit of a tool, in seconds, counted from when it starts working.
 tool_deadline_secs = 10
 
 # Largest reply accepted from Herdr, in megabytes.
@@ -77,7 +77,7 @@ pub struct Settings {
     pub allowed_hosts: Vec<String>,
     /// Hosts a client's metadata document may be on.
     pub oauth_client_hosts: Vec<String>,
-    /// Longest a tool may take, unless it sets its own limit.
+    /// Time limit of a tool, counted from when it starts working.
     pub tool_deadline_secs: u64,
     /// Largest reply line accepted from Herdr, in megabytes.
     pub herdr_max_reply_mb: u32,
