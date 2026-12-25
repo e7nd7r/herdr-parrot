@@ -31,7 +31,10 @@ impl Tool for ListInput {
         let workspace = self.workspace.text("workspace")?;
         let tab = self.tab.text("tab")?;
         if tab.is_some() && workspace.is_none() {
-            return Err(ToolError::Refused(speech::WHICH_WORKSPACE_FOR_TAB.into()));
+            return Err(ToolError::refused(
+                "missing input",
+                speech::WHICH_WORKSPACE_FOR_TAB,
+            ));
         }
         let snapshot = herdr.snapshot().await?;
         let Some(workspace) = workspace else {

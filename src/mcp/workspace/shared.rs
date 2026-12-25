@@ -41,7 +41,7 @@ pub(super) fn free_among_workspaces(
         .iter()
         .filter(|w| Some(w.id.as_str()) != renamed);
     let taken = others.any(|w| w.label() == Some(new.name()));
-    refuse_if(taken, || {
+    refuse_if(taken, "name taken", || {
         speech::name_taken(Thing::Workspace, new.name(), None)
     })
 }
@@ -57,7 +57,7 @@ pub(super) fn free_among_tabs(
         .tabs_of(workspace)
         .filter(|t| Some(t.id.as_str()) != renamed)
         .any(|t| t.label() == Some(new.name()));
-    refuse_if(taken, || {
+    refuse_if(taken, "name taken", || {
         speech::name_taken(Thing::Tab, new.name(), Some(workspace))
     })
 }
@@ -74,14 +74,18 @@ pub(super) fn free_among_panes(
         .panes_in(workspace)
         .filter(|p| Some(p.id.as_str()) != renamed)
         .any(|p| p.label() == Some(new.name()));
-    refuse_if(taken, || {
+    refuse_if(taken, "name taken", || {
         speech::name_taken(Thing::Pane, new.name(), Some(workspace))
     })
 }
 
-pub(super) fn refuse_if(refuse: bool, sentence: impl FnOnce() -> String) -> Result<(), ToolError> {
+pub(super) fn refuse_if(
+    refuse: bool,
+    reason: &'static str,
+    sentence: impl FnOnce() -> String,
+) -> Result<(), ToolError> {
     if refuse {
-        return Err(ToolError::Refused(sentence()));
+        return Err(ToolError::refused(reason, sentence()));
     }
     Ok(())
 }

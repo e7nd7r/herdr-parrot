@@ -46,7 +46,7 @@ impl Tool for SwitchToInput {
         let kind = self
             .kind
             .one_of(speech::KINDS_AND_AGENT)?
-            .ok_or_else(|| ToolError::Refused(speech::needed("kind")))?;
+            .ok_or_else(|| ToolError::refused("missing input", speech::needed("kind")))?;
         let target = self.target.needed_text("target")?;
         let scope = match kind {
             Kind::Workspace => {

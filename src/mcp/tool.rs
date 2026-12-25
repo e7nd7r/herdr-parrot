@@ -30,19 +30,35 @@ pub enum ToolError {
     /// Definite: nothing more was or will be sent for this call. A tool that
     /// refuses after a command went out must account for it in the sentence,
     /// because the runner then never says that something was sent.
-    #[error("{0}")]
-    Refused(String),
+    #[error("{sentence}")]
+    Refused {
+        /// Why, in a few words for the log. The sentence stays out of it: it can
+        /// repeat text from outside.
+        reason: &'static str,
+        /// What the user hears.
+        sentence: String,
+    },
+}
+
+impl ToolError {
+    /// A [`Refused`](Self::Refused).
+    pub fn refused(reason: &'static str, sentence: impl Into<String>) -> Self {
+        Self::Refused {
+            reason,
+            sentence: sentence.into(),
+        }
+    }
 }
 
 impl From<Unresolved> for ToolError {
     fn from(unresolved: Unresolved) -> Self {
-        Self::Refused(unresolved.to_string())
+        Self::refused(unresolved.reason(), unresolved.to_string())
     }
 }
 
 impl From<NameError> for ToolError {
     fn from(error: NameError) -> Self {
-        Self::Refused(error.to_string())
+        Self::refused(error.reason(), error.to_string())
     }
 }
 
@@ -205,10 +221,12 @@ impl ToolRunner {
             let result = CallToolResult::success(say(speech::UNCONFIRMED));
             ("unconfirmed", result)
         };
+        let mut refused_because = None;
         let (outcome, reply) = match result {
             Ok(Ok(Done::Full(sentence))) => ("ok", CallToolResult::success(say(&sentence))),
             Ok(Ok(Done::Partial(sentence))) => ("partial", CallToolResult::success(say(&sentence))),
-            Ok(Err(ToolError::Refused(sentence))) => {
+            Ok(Err(ToolError::Refused { reason, sentence })) => {
+                refused_because = Some(reason);
                 ("refused", CallToolResult::error(say(&sentence)))
             }
             Ok(Err(ToolError::Herdr(error))) => {
@@ -225,6 +243,7 @@ impl ToolRunner {
         tracing::info!(
             tool = name,
             outcome,
+            reason = refused_because,
             duration_ms = started.elapsed().as_millis(),
             "tool call"
         );

@@ -54,12 +54,12 @@ impl Names for RenameRequest {
 impl RenameRequest {
     fn parse(input: &RenameInput) -> Result<Self, ToolError> {
         if input.kind.is("agent") {
-            return Err(ToolError::Refused(speech::AGENTS_ARE_NAMED.into()));
+            return Err(ToolError::refused("agent", speech::AGENTS_ARE_NAMED));
         }
         let kind = input
             .kind
             .one_of(speech::KINDS)?
-            .ok_or_else(|| ToolError::Refused(speech::needed("kind")))?;
+            .ok_or_else(|| ToolError::refused("missing input", speech::needed("kind")))?;
         let target = input.target.needed_text("target")?.to_owned();
         let new_name = input.new_name.needed_text("new name")?;
         // No catch-all arm: a new kind has its own rules for names and scope,

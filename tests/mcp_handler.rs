@@ -407,7 +407,7 @@ async fn a_refusal_is_said_as_it_is_even_after_a_command_went_out() {
 
     let before = tools
         .run(body(async |_: ToolHerdr| {
-            Err(ToolError::Refused(REFUSAL.into()))
+            Err(ToolError::refused("test", REFUSAL))
         }))
         .await;
     assert_spoken(&before, REFUSAL, true);
@@ -416,7 +416,7 @@ async fn a_refusal_is_said_as_it_is_even_after_a_command_went_out() {
     let after = tools
         .run(body(async |herdr: ToolHerdr| {
             herdr.command::<_, Value>("agent.prompt", json!({})).await?;
-            Err(ToolError::Refused(REFUSAL.into()))
+            Err(ToolError::refused("test", REFUSAL))
         }))
         .await;
     assert_spoken(&after, REFUSAL, true);

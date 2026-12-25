@@ -783,6 +783,37 @@ async fn the_log_tells_a_partial_outcome_from_a_full_one() {
 }
 
 #[tokio::test]
+async fn the_log_tells_why_a_call_was_refused() {
+    let mut stub = Stub::willing();
+    for (arguments, reason) in [
+        (json!({}), "missing input"),
+        (new_tab(json!({ "name": 3 })), "not text"),
+        (new_tab(json!({ "kind": "window" })), "bad value"),
+        (new_tab(json!({ "percent": 30 })), "input of another kind"),
+        (new_tab(json!({ "name": "Checks" })), "name starts badly"),
+        (new_tab(json!({ "path": "blog" })), "bad path"),
+        (new_tab(json!({ "workspace": "zz" })), "no match"),
+        (new_pane(json!({ "in": "logs" })), "several matches"),
+        (new_tab(json!({ "name": "tests" })), "name taken"),
+        (
+            new_tab(json!({ "path": "/etc" })),
+            "outside the allowed folders",
+        ),
+        (
+            new_tab(json!({ "path": stub.folder("nope") })),
+            "no folder with that name",
+        ),
+    ] {
+        let log = log_of(&stub, arguments).await;
+        let reason = format!("reason=\"{reason}\"");
+        assert_logged(&log, &["tool call", "outcome=\"refused\"", &reason]);
+    }
+    stub.policy.max_panes = 1;
+    let log = log_of(&stub, new_tab(json!({}))).await;
+    assert_logged(&log, &["outcome=\"refused\"", "reason=\"pane cap\""]);
+}
+
+#[tokio::test]
 async fn the_log_keeps_the_folder_and_the_error() {
     let stub = Stub::willing();
     let path = stub.folder("nope");

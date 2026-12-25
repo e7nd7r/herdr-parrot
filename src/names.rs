@@ -28,6 +28,19 @@ pub enum NameError {
 
 impl std::error::Error for NameError {}
 
+impl NameError {
+    /// Which rule it breaks, for the log.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Empty => "empty name",
+            Self::BadStart => "name starts badly",
+            Self::BadCharacter => "bad character in name",
+            Self::TooLong => "name too long",
+            Self::LooksLikeId => "name like an id",
+        }
+    }
+}
+
 impl std::fmt::Display for NameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {

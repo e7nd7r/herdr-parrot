@@ -15,8 +15,18 @@ use crate::{
 /// A reference that means no entity or several, explained with the ids to
 /// choose from.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct Unresolved(String);
+#[error("{sentence}")]
+pub struct Unresolved {
+    reason: &'static str,
+    sentence: String,
+}
+
+impl Unresolved {
+    /// Whether nothing or several things matched, for the log.
+    pub(super) fn reason(&self) -> &'static str {
+        self.reason
+    }
+}
 
 /// Finds a workspace by label or id.
 ///
@@ -132,22 +142,18 @@ impl Search<'_> {
         match matching.as_slice() {
             [] => {
                 let all = candidates.into_iter().map(brief).collect();
-                Err(Unresolved(speech::miss(
-                    self.kind,
-                    self.reference,
-                    self.scope,
-                    all,
-                )))
+                Err(Unresolved {
+                    reason: "no match",
+                    sentence: speech::miss(self.kind, self.reference, self.scope, all),
+                })
             }
             [only] => Ok(only),
             several => {
                 let matching = several.iter().copied().map(full).collect();
-                Err(Unresolved(speech::collision(
-                    self.kind,
-                    self.reference,
-                    self.scope,
-                    matching,
-                )))
+                Err(Unresolved {
+                    reason: "several matches",
+                    sentence: speech::collision(self.kind, self.reference, self.scope, matching),
+                })
             }
         }
     }

@@ -157,7 +157,7 @@ impl CreateRequest {
         let kind = input
             .kind
             .one_of(speech::KINDS)?
-            .ok_or_else(|| ToolError::Refused(speech::needed("kind")))?;
+            .ok_or_else(|| ToolError::refused("missing input", speech::needed("kind")))?;
         let name = input.name.needed_text("name")?;
         match kind {
             Kind::Workspace => NewWorkspace::parse(input, name).map(Self::Workspace),
@@ -175,7 +175,7 @@ impl NewWorkspace {
         names::validate_workspace(name)?;
         let folder = input
             .folder()?
-            .ok_or_else(|| ToolError::Refused(speech::WHICH_FOLDER.into()))?;
+            .ok_or_else(|| ToolError::refused("missing input", speech::WHICH_FOLDER))?;
         Ok(Self {
             name: name.to_owned(),
             folder,
@@ -208,7 +208,7 @@ impl NewPane {
     fn parse(input: &CreateInput, name: &str) -> Result<Self, ToolError> {
         input.refuse_pane_name(Thing::Pane)?;
         let workspace = which_workspace(&input.workspace)?;
-        let next_to_what = || ToolError::Refused(speech::NEXT_TO_WHAT.into());
+        let next_to_what = || ToolError::refused("missing input", speech::NEXT_TO_WHAT);
         let place = input.in_kind.one_of(speech::NEXT_TO_WHAT)?;
         let place = place.ok_or_else(next_to_what)?;
         let next_to = input.r#in.text("tab or pane to go next to")?;
@@ -217,7 +217,7 @@ impl NewPane {
         let direction = input.direction.one_of(speech::DIRECTIONS)?;
         let percent = input.percent.one_of::<u8>(speech::BAD_PERCENT)?;
         if percent.is_some_and(|percent| !(10..=90).contains(&percent)) {
-            return Err(ToolError::Refused(speech::BAD_PERCENT.into()));
+            return Err(ToolError::refused("bad value", speech::BAD_PERCENT));
         }
         Ok(Self {
             name: name.to_owned(),
@@ -261,7 +261,10 @@ impl CreateInput {
 
 fn refuse_given(kind: Thing, inputs: &[(&Raw, Extra)]) -> Result<(), ToolError> {
     match inputs.iter().find(|(input, _)| input.is_given()) {
-        Some((_, extra)) => Err(ToolError::Refused(speech::does_not_take(kind, *extra))),
+        Some((_, extra)) => Err(ToolError::refused(
+            "input of another kind",
+            speech::does_not_take(kind, *extra),
+        )),
         None => Ok(()),
     }
 }

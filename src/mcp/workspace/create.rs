@@ -170,7 +170,9 @@ fn pane_to_split<'a>(
         Place::Tab => {
             let tab = resolve::tab(snapshot, workspace, &new.next_to)?;
             let last = snapshot.panes_of(tab).last();
-            last.ok_or_else(|| ToolError::Refused(speech::nothing_to_split(tab)))
+            last.ok_or_else(|| {
+                ToolError::refused("nothing to split", speech::nothing_to_split(tab))
+            })
         }
     }
 }
@@ -179,7 +181,9 @@ fn pane_to_split<'a>(
 /// programs. Without a limit, one looping client could take them all.
 fn room_for_a_pane(snapshot: &Snapshot, policy: &WorkspacePolicy) -> Result<(), ToolError> {
     let panes = snapshot.panes.len();
-    refuse_if(panes >= policy.max_panes, || speech::too_many_panes(panes))
+    refuse_if(panes >= policy.max_panes, "pane cap", || {
+        speech::too_many_panes(panes)
+    })
 }
 
 async fn folder(

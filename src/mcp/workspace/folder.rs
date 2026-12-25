@@ -32,7 +32,7 @@ pub(super) struct GivenFolder(PathBuf);
 impl GivenFolder {
     pub(super) fn parse(path: &str) -> Result<Self, ToolError> {
         Self::parse_at_home(path, std::env::home_dir().as_deref())
-            .map_err(|sentence| ToolError::Refused(sentence.into()))
+            .map_err(|sentence| ToolError::refused("bad path", sentence))
     }
 
     fn parse_at_home(path: &str, home: Option<&Path>) -> Result<Self, &'static str> {
@@ -59,12 +59,13 @@ impl GivenFolder {
     pub(super) async fn check(&self, policy: &WorkspacePolicy) -> Result<Folder, ToolError> {
         usable(&self.0, policy).await.map_err(|unusable| {
             unusable.log(&self.0);
-            ToolError::Refused(match unusable {
+            let sentence = match &unusable {
                 Unusable::Outside(_) => speech::FOLDER_OUTSIDE.to_owned(),
                 Unusable::Failed(error) => {
-                    speech::unusable_folder(&self.0, std::env::home_dir().as_deref(), &error)
+                    speech::unusable_folder(&self.0, std::env::home_dir().as_deref(), error)
                 }
-            })
+            };
+            ToolError::refused(unusable.reason(), sentence)
         })
     }
 }
@@ -82,7 +83,12 @@ pub(super) async fn of_workspace(
     workspace: &Workspace,
     policy: &WorkspacePolicy,
 ) -> Result<Folder, ToolError> {
-    let unknown = || ToolError::Refused(speech::unknown_folder(workspace));
+    let unknown = || {
+        ToolError::refused(
+            "workspace folder unknown",
+            speech::unknown_folder(workspace),
+        )
+    };
     let cwd = snapshot
         .tabs_of(workspace)
         .next()
@@ -95,7 +101,7 @@ pub(super) async fn of_workspace(
     // than one the user gives.
     usable(cwd, policy).await.map_err(|unusable| {
         unusable.log(cwd);
-        unknown()
+        ToolError::refused(unusable.reason(), speech::unknown_folder(workspace))
     })
 }
 
@@ -108,6 +114,19 @@ enum Unusable {
 }
 
 impl Unusable {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Outside(_) => "outside the allowed folders",
+            Self::Failed(error) => match error.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+                    "no folder with that name"
+                }
+                io::ErrorKind::PermissionDenied => "folder not permitted",
+                _ => "folder cannot be opened",
+            },
+        }
+    }
+
     fn log(&self, path: &Path) {
         match self {
             Self::Outside(None) => tracing::warn!(?path, "folder not allowed"),

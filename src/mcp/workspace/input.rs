@@ -25,14 +25,14 @@ impl Raw {
         match &self.0 {
             None => Ok(None),
             Some(Value::String(text)) => Ok(Some(text)),
-            Some(_) => Err(ToolError::Refused(speech::not_text(name))),
+            Some(_) => Err(ToolError::refused("not text", speech::not_text(name))),
         }
     }
 
     /// As [`text`](Self::text), for an input the tool cannot do without.
     pub(super) fn needed_text(&self, name: &str) -> Result<&str, ToolError> {
         self.text(name)?
-            .ok_or_else(|| ToolError::Refused(speech::needed(name)))
+            .ok_or_else(|| ToolError::refused("missing input", speech::needed(name)))
     }
 
     /// The input as a `T`, or a refusal in the words of `otherwise`, which says
@@ -43,7 +43,9 @@ impl Raw {
     ) -> Result<Option<T>, ToolError> {
         self.0
             .as_ref()
-            .map(|value| T::deserialize(value).map_err(|_| ToolError::Refused(otherwise.into())))
+            .map(|value| {
+                T::deserialize(value).map_err(|_| ToolError::refused("bad value", otherwise))
+            })
             .transpose()
     }
 
@@ -58,13 +60,16 @@ impl Raw {
 pub(super) fn which_workspace(input: &Raw) -> Result<&str, ToolError> {
     input
         .text("workspace")?
-        .ok_or_else(|| ToolError::Refused(speech::WHICH_WORKSPACE.into()))
+        .ok_or_else(|| ToolError::refused("missing input", speech::WHICH_WORKSPACE))
 }
 
 /// Refuses a workspace to act in when the target is itself a workspace.
 pub(super) fn no_workspace(input: &Raw) -> Result<(), ToolError> {
     if input.is_given() {
-        return Err(ToolError::Refused(speech::WORKSPACE_IN_WORKSPACE.into()));
+        return Err(ToolError::refused(
+            "input of another kind",
+            speech::WORKSPACE_IN_WORKSPACE,
+        ));
     }
     Ok(())
 }
