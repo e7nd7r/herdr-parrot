@@ -5,14 +5,14 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     sync::Mutex,
-    time::{error::Elapsed, timeout},
+    time::{Instant, error::Elapsed, timeout},
 };
 
 use super::resolve::Unresolved;
@@ -97,9 +97,10 @@ pub trait Tool: Send {
     /// The inputs once checked.
     type Request: Send;
 
-    /// Longest this call may take, not counting the wait for its turn. `usual` is the configured limit; a tool
-    /// overrides this when its Herdr calls can add up to more, because running
-    /// out of time after a command loses what the command did.
+    /// Longest this call may take, not counting the wait for its turn. `usual`
+    /// is the configured limit; a tool overrides this when its Herdr calls can
+    /// add up to more, because running out of time after a command loses what
+    /// the command did.
     fn deadline(&self, usual: Duration) -> Duration {
         usual
     }
@@ -273,8 +274,14 @@ impl ToolRunner {
             client: self.herdr.clone(),
             command_started: Arc::clone(&command_started),
         };
+        let mut waited = None;
         let result = match tool.check() {
-            Ok(request) if T::ONE_AT_A_TIME => self.alone(deadline, tool.run(request, herdr)).await,
+            Ok(request) if T::ONE_AT_A_TIME => {
+                let work = tool.run(request, herdr);
+                let (wait, result) = self.alone(deadline, work).await;
+                waited = Some(wait);
+                result
+            }
             Ok(request) => timeout(deadline, tool.run(request, herdr)).await,
             Err(refusal) => Ok(Err(refusal)),
         };
@@ -304,18 +311,22 @@ impl ToolRunner {
             Err(_) if command_started => unconfirmed(),
             Err(_) => ("deadline", CallToolResult::error(say(speech::TOO_LONG))),
         };
+        // Apart from each other, a slow Herdr is not mistaken for a long wait.
+        let worked = started.elapsed().saturating_sub(waited.unwrap_or_default());
         tracing::info!(
             tool = name,
             outcome,
             reason = refused_because,
-            duration_ms = started.elapsed().as_millis(),
+            waited_ms = waited.map(|waited| waited.as_millis()),
+            duration_ms = worked.as_millis(),
             "tool call"
         );
         reply
     }
 
     /// Runs `work` within `deadline` while no other call is in here, so what it
-    /// checks still holds when it acts on it.
+    /// checks still holds when it acts on it. Also returns how long the wait for
+    /// that was.
     ///
     /// The lock is taken and released here and never handed out. It is not
     /// reentrant: `work` waiting for it would wait for itself.
@@ -323,12 +334,16 @@ impl ToolRunner {
         &self,
         deadline: Duration,
         work: impl Future<Output = Result<Done, ToolError>>,
-    ) -> Result<Result<Done, ToolError>, Elapsed> {
-        let Ok(_turn) = timeout(TURN_LIMIT, self.changing.lock()).await else {
-            return Ok(Err(ToolError::refused("busy", speech::BUSY)));
+    ) -> (Duration, Result<Result<Done, ToolError>, Elapsed>) {
+        let started = Instant::now();
+        let turn = timeout(TURN_LIMIT, self.changing.lock()).await;
+        let waited = started.elapsed();
+        let Ok(_turn) = turn else {
+            let busy = ToolError::refused("busy", speech::BUSY);
+            return (waited, Ok(Err(busy)));
         };
         // The deadline starts only now: a long wait would otherwise leave too
         // little time, and cut the call off half-way through a change.
-        timeout(deadline, work).await
+        (waited, timeout(deadline, work).await)
     }
 }

@@ -1013,6 +1013,34 @@ async fn the_log_tells_a_partial_outcome_from_a_full_one() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_log_tells_the_wait_for_a_turn_from_the_work() {
+    /// The values of `field` in the lines about calls of `tool`, in seconds.
+    fn seconds(log: &[String], tool: &str, field: &str) -> Vec<u64> {
+        let tool = format!("tool=\"{tool}\"");
+        log.iter()
+            .filter(|line| line.contains("tool call") && line.contains(&tool))
+            .filter_map(|line| line.split_once(&format!("{field}="))?.1.split(' ').next())
+            .map(|ms| (ms.parse::<u64>().unwrap() + 500) / 1000)
+            .collect()
+    }
+
+    let stub = Stub::slowest();
+    let log = log_while(async {
+        let parrot = stub.parrot();
+        let calls = ["one", "two"].map(|name| new_tab(json!({ "name": name })));
+        call_at_once(&parrot, "create", calls).await;
+        call(parrot, "list", json!({})).await;
+    })
+    .await;
+    // A tab takes three calls to Herdr of 3 s each.
+    assert_eq!(seconds(&log, "create", "waited_ms"), [0, 9], "{log:#?}");
+    assert_eq!(seconds(&log, "create", "duration_ms"), [9, 9]);
+    // `list` takes no turns.
+    assert!(seconds(&log, "list", "waited_ms").is_empty(), "{log:#?}");
+    assert_eq!(seconds(&log, "list", "duration_ms"), [3]);
+}
+
 #[tokio::test]
 async fn the_log_tells_why_a_call_was_refused() {
     let mut stub = Stub::willing();
