@@ -571,6 +571,29 @@ async fn the_wait_for_its_turn_does_not_count_against_the_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_bad_input_is_refused_without_waiting_for_a_turn() {
+    let stub = Stub::slowest();
+    let parrot = stub.parrot();
+    let creating = start_creating(&stub, &parrot).await;
+    let started = Instant::now();
+    let rename = |name| json!({ "kind": "workspace", "target": "pergamini", "new_name": name });
+    for (tool, arguments, text) in [
+        (
+            "create",
+            new_tab(json!({ "cwd": "/etc" })),
+            "create doesn't take cwd.",
+        ),
+        ("create", new_tab(json!({ "name": "Checks" })), NAME_RULE),
+        ("rename", rename("Docs"), NAME_RULE),
+    ] {
+        assert_says(&call(parrot.clone(), tool, arguments).await, text, true);
+    }
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert!(!creating.is_finished());
+    assert_says(&creating.await.unwrap(), "Created workspace blog.", false);
+}
+
+#[tokio::test(start_paused = true)]
 async fn tools_that_create_and_rename_nothing_do_not_wait() {
     let stub = Stub::slowest();
     let parrot = stub.parrot();
