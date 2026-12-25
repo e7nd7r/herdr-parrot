@@ -174,7 +174,64 @@ async fn is_in_an_allowed_one(path: &Path, policy: &WorkspacePolicy) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, os::unix::fs::symlink};
+
     use super::*;
+
+    /// A folder with `real/inside` in it, and `link`, which leads to `real`.
+    struct Linked(PathBuf);
+
+    impl Linked {
+        fn new(name: &str) -> Self {
+            let folder = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            fs::create_dir_all(folder.join("real/inside")).unwrap();
+            // The temporary folder can itself be behind a link.
+            let folder = fs::canonicalize(folder).unwrap();
+            symlink(folder.join("real"), folder.join("link")).unwrap();
+            Self(folder)
+        }
+
+        async fn check(&self, path: &str, policy: &WorkspacePolicy) -> Result<String, String> {
+            let given = GivenFolder(self.0.join(path));
+            let checked = given.check(policy).await;
+            checked.map(|folder| folder.0).map_err(|e| e.to_string())
+        }
+    }
+
+    impl Drop for Linked {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_denied_folder_written_through_a_link_is_denied() {
+        let folder = Linked::new("hp-denied");
+        let policy = WorkspacePolicy {
+            roots: vec![folder.0.clone()],
+            denied: vec![folder.0.join("link")],
+            max_panes: 1,
+        };
+        for path in ["real", "link", "real/inside", "link/inside"] {
+            let refused = folder.check(path, &policy).await.unwrap_err();
+            assert_eq!(refused, speech::FOLDER_OUTSIDE, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_root_written_through_a_link_allows_what_is_in_it() {
+        let folder = Linked::new("hp-root");
+        let policy = WorkspacePolicy {
+            roots: vec![folder.0.join("link")],
+            denied: Vec::new(),
+            max_panes: 1,
+        };
+        let real = folder.0.join("real/inside");
+        for path in ["real/inside", "link/inside"] {
+            let allowed = folder.check(path, &policy).await.unwrap();
+            assert_eq!(Path::new(&allowed), real, "{path}");
+        }
+    }
 
     #[test]
     fn a_path_is_refused_by_its_text_alone() {

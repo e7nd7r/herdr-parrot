@@ -350,7 +350,7 @@ async fn herdr_gets_the_very_folder_that_was_checked() {
 
 #[tokio::test]
 async fn a_folder_is_looked_up_only_when_nothing_else_is_wrong() {
-    let stub = Stub::willing();
+    let mut stub = Stub::willing();
     for path in ["/etc", "/etc/zz-nope-zz"] {
         for (arguments, expected) in [
             (
@@ -365,9 +365,33 @@ async fn a_folder_is_looked_up_only_when_nothing_else_is_wrong() {
                 new_workspace(&stub, json!({ "name": "notes", "path": path })),
                 "There's already a workspace called notes.",
             ),
+            (
+                new_tab(json!({ "name": "tests", "path": path })),
+                "There's already a tab called tests in pergamini.",
+            ),
+            (
+                new_tab(json!({ "pane_name": "runner", "path": path })),
+                "There's already a pane called runner in pergamini.",
+            ),
+            (
+                new_pane(json!({ "name": "logs", "path": path })),
+                "There's already a pane called logs in pergamini.",
+            ),
         ] {
             let result = stub.call("create", arguments).await;
             assert!(said(&result).starts_with(expected), "{}", said(&result));
+        }
+    }
+    stub.policy.max_panes = 1;
+    for path in ["/etc", "/etc/zz-nope-zz"] {
+        for arguments in [
+            new_workspace(&stub, json!({ "path": path })),
+            new_tab(json!({ "path": path })),
+            new_pane(json!({ "path": path })),
+        ] {
+            let result = stub.call("create", arguments).await;
+            let said = said(&result);
+            assert!(said.ends_with(" panes; close some first."), "{said}");
         }
     }
     stub.assert_sent([]);
