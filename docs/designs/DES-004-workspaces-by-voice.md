@@ -2,7 +2,7 @@
 title: "DES-004: Workspaces by voice — list, create, rename, switch to and close, start and name agents"
 date: 2026-12-23
 status: approved          # draft -> approved -> implemented (then never edited)
-iteration: 8              # bumped on each re-approval before implementation
+iteration: 9              # bumped on each re-approval before implementation
 author: Esteban Dorador
 tags: [design, herdr-parrot, mcp, workspaces, confirmation, agents]
 priority: high
@@ -24,6 +24,7 @@ changelog:
   - 2026-12-24 (v6): Approved. Owner decisions on the review of T2. Folders are confined to `workspace_roots` minus `workspace_denied`, canonicalized, and the default folder is checked like a given one; `max_panes` caps `create`; `percent` (integer, the new pane's share) replaces `ratio`; inputs that belong to another kind, and unknown kinds or directions, are refused in words, never as protocol errors; checks that need no Herdr call run first and the disk is checked last; failure sentences name their cause; every sentence lives in `speech`; unlabeled panes are said by what runs in them; echoed references are capped; tools implement a `Tool` trait with a `deadline()`, and a partial `create` is logged as its own outcome; one test file per tool, with fixtures recorded by a recipe; an item never clashes with its own name; the clause on taken labels in a new workspace is dropped
   - 2026-12-24 (v7): Owner decision: `create`, `rename` and `switch_to` declare `destructive_hint = false`
   - 2026-12-25 (v8): Owner decisions on the second review of T2. One lock for `create` and `rename`, held from the snapshot to the last command, with a 10 s limit on the wait; inputs are checked before the lock and before Herdr, and one the tool does not know refuses the call; `create` gets the larger of the configured deadline and 15 s; a naming that was never sent is said as not done; blank names and references count as missing; invisible characters are replaced in echoed text; no home folder means no allowed folder; every refusal logs a reason; panics are logged first, then the process stops gracefully; recorded why a link may tell whether its target exists
+  - 2026-12-25 (v9): Owner decisions on the third review of T2. Accepting connections runs in a task of its own, so a panic there also ends in a graceful stop; the log has the wait for the lock apart from the time worked; `tool_deadline_secs` is described as counted from when the tool starts working; `serve` no longer warns that `create` gets 15 s
 ---
 
 # DES-004: Workspaces by voice — list, create, rename, switch to and close, start and name agents
@@ -458,6 +459,9 @@ request, prevents that:
 - The wait is at most 10 s. Then the call is refused with nothing sent:
   "Parrot is busy with another change, so I did nothing. Try again in a
   moment."
+- The log line of a `create` or `rename` has the wait as `waited_ms`, apart
+  from `duration_ms`, the time the tool worked, so a slow Herdr can be told
+  from a wait. Other tools have no `waited_ms`.
 
 One lock per workspace would not do, because the pane cap and workspace names
 belong to the whole session.
@@ -469,6 +473,10 @@ happens while the log is being written. If the server cannot go on, it logs
 that first, then ends as it does on SIGTERM: no new connections, 5 s for the
 requests in flight, the control socket removed. The process then exits with an
 error, so launchd starts it again.
+
+The loop that accepts connections and the control socket each run in a task of
+their own, so a panic in either leaves the requests in flight running and
+takes this path.
 
 ### Tools
 
@@ -746,8 +754,6 @@ Parrot always sends `cwd`; it never relies on Herdr's `new_cwd` setting.
 - `create`'s deadline is the larger of `tool_deadline_secs` and 15 s: a new
   workspace takes four Herdr calls (snapshot, create, two renames), which
   can exceed 10 s, and the partial outcome must not be lost to a deadline.
-  When the configured value is below 15 s, `serve` logs a warning that
-  `create` gets 15 s.
 - New items are created with `focus: false`, so the assistant never steals
   focus from the owner working in the same session; `switch_to` brings them
   forward.
@@ -1068,7 +1074,8 @@ pub struct Settings {
 ```
 
 All are plain settings in `config.toml` (layered as in DES-001); `init`
-writes the defaults.
+writes the defaults. DES-001's `tool_deadline_secs` is now described there as
+the time limit of a tool, counted from when it starts working.
 
 An entry of `workspace_roots` or `workspace_denied` is `~`, starts with `~/`,
 or is absolute; `serve` refuses to start with any other, and with a
@@ -1355,8 +1362,10 @@ Unit tests stay next to the code they test, in each source file.
   naming that was never sent is not said to be sent; an unknown input next to
   valid ones is refused in words and Herdr receives nothing; parallel `create`
   calls never pass `max_panes` nor repeat a name, of two parallel `rename`
-  calls to one name only one succeeds, and a call that waits over 10 s sends
-  nothing; every tool answers within its deadline when each
+  calls to one name only one succeeds, a call that waits over 10 s sends
+  nothing, and one with a bad input is refused without waiting; the log has
+  the wait apart from the work; after a panic while accepting connections the
+  error is logged first and the requests in flight finish; every tool answers within its deadline when each
   Herdr call takes the longest its timeout allows; `switch_to` an agent with no name sends
   `agent.focus` with its pane id; manual check on live Herdr: each item
   appears, is renamed and comes to the front, a new tab or pane starts in
