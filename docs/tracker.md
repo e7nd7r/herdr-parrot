@@ -42,7 +42,7 @@ Status values: `open` · `in-design` · `designed` · `in-progress` · `done` ·
 | Task | Status |
 |------|--------|
 | T1: Tool errors, target resolution and `list` | done |
-| T2: `create`, `rename` and `switch_to` | in-progress |
+| T2: `create`, `rename` and `switch_to` | done |
 | T3: Generic confirmation codes and `close` | open |
 | T4: `start_agent`, `name_agent`, settings and server instructions | open |
 
