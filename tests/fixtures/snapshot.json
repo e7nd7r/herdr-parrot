@@ -210,7 +210,7 @@
   "panes": [
    {
     "pane_id": "w1:p1",
-    "terminal_id": "term_66365862ff2bd1",
+    "terminal_id": "term_1",
     "workspace_id": "w1",
     "tab_id": "w1:t1",
     "focused": true,
@@ -227,7 +227,7 @@
    },
    {
     "pane_id": "w1:p2",
-    "terminal_id": "term_6636586301da82",
+    "terminal_id": "term_2",
     "workspace_id": "w1",
     "tab_id": "w1:t1",
     "focused": false,
@@ -244,7 +244,7 @@
    },
    {
     "pane_id": "w1:p3",
-    "terminal_id": "term_663658630340a3",
+    "terminal_id": "term_3",
     "workspace_id": "w1",
     "tab_id": "w1:t1",
     "focused": false,
@@ -262,7 +262,7 @@
    },
    {
     "pane_id": "w1:p5",
-    "terminal_id": "term_663658630593d5",
+    "terminal_id": "term_4",
     "workspace_id": "w1",
     "tab_id": "w1:t3",
     "focused": false,
@@ -279,7 +279,7 @@
    },
    {
     "pane_id": "w1:p8",
-    "terminal_id": "term_663658630f4678",
+    "terminal_id": "term_5",
     "workspace_id": "w1",
     "tab_id": "w1:t3",
     "focused": false,
@@ -296,7 +296,7 @@
    },
    {
     "pane_id": "w1:p9",
-    "terminal_id": "term_663658631054b9",
+    "terminal_id": "term_6",
     "workspace_id": "w1",
     "tab_id": "w1:t3",
     "focused": false,
@@ -313,7 +313,7 @@
    },
    {
     "pane_id": "w1:p6",
-    "terminal_id": "term_663658630d2e86",
+    "terminal_id": "term_7",
     "workspace_id": "w1",
     "tab_id": "w1:t4",
     "focused": false,
@@ -330,7 +330,7 @@
    },
    {
     "pane_id": "w1:p7",
-    "terminal_id": "term_663658630e3c87",
+    "terminal_id": "term_8",
     "workspace_id": "w1",
     "tab_id": "w1:t4",
     "focused": false,
@@ -347,7 +347,7 @@
    },
    {
     "pane_id": "w2:p1",
-    "terminal_id": "term_66365863115aea",
+    "terminal_id": "term_9",
     "workspace_id": "w2",
     "tab_id": "w2:t1",
     "focused": false,
@@ -363,7 +363,7 @@
    },
    {
     "pane_id": "w3:p1",
-    "terminal_id": "term_66365863157e0b",
+    "terminal_id": "term_10",
     "workspace_id": "w3",
     "tab_id": "w3:t1",
     "focused": false,
@@ -380,7 +380,7 @@
    },
    {
     "pane_id": "w4:p1",
-    "terminal_id": "term_6636586319225c",
+    "terminal_id": "term_11",
     "workspace_id": "w4",
     "tab_id": "w4:t1",
     "focused": false,
@@ -396,7 +396,7 @@
    },
    {
     "pane_id": "w5:p1",
-    "terminal_id": "term_6636586319e11d",
+    "terminal_id": "term_12",
     "workspace_id": "w5",
     "tab_id": "w5:t1",
     "focused": false,
@@ -412,7 +412,7 @@
    },
    {
     "pane_id": "w5:p2",
-    "terminal_id": "term_663658631bf0f10",
+    "terminal_id": "term_13",
     "workspace_id": "w5",
     "tab_id": "w5:t2",
     "focused": false,
@@ -428,7 +428,7 @@
    },
    {
     "pane_id": "w5:p3",
-    "terminal_id": "term_663658631c99611",
+    "terminal_id": "term_14",
     "workspace_id": "w5",
     "tab_id": "w5:t3",
     "focused": false,
@@ -444,7 +444,7 @@
    },
    {
     "pane_id": "w6:p1",
-    "terminal_id": "term_663658631a8f2e",
+    "terminal_id": "term_15",
     "workspace_id": "w6",
     "tab_id": "w6:t1",
     "focused": false,
@@ -460,7 +460,7 @@
    },
    {
     "pane_id": "w7:p1",
-    "terminal_id": "term_663658631b414f",
+    "terminal_id": "term_16",
     "workspace_id": "w7",
     "tab_id": "w7:t1",
     "focused": false,
@@ -862,7 +862,7 @@
   ],
   "agents": [
    {
-    "terminal_id": "term_6636586301da82",
+    "terminal_id": "term_2",
     "agent": "claude",
     "agent_status": "blocked",
     "workspace_id": "w1",
@@ -875,7 +875,7 @@
     "revision": 0
    },
    {
-    "terminal_id": "term_663658630340a3",
+    "terminal_id": "term_3",
     "name": "backend",
     "agent": "claude",
     "agent_status": "working",
@@ -889,7 +889,7 @@
     "revision": 0
    },
    {
-    "terminal_id": "term_663658630d2e86",
+    "terminal_id": "term_7",
     "name": "runner",
     "agent": "claude",
     "agent_status": "idle",
@@ -903,7 +903,7 @@
     "revision": 0
    },
    {
-    "terminal_id": "term_66365863157e0b",
+    "terminal_id": "term_10",
     "name": "fixer",
     "agent": "claude",
     "agent_status": "idle",

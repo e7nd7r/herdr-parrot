@@ -61,8 +61,13 @@ impl Cli {
     ///
     /// # Errors
     ///
-    /// When the command fails; the message is ready to show to the user.
+    /// When the command fails or panics; the message is ready to show to the
+    /// user.
     pub async fn run(self) -> anyhow::Result<()> {
+        without_unwinding(self.run_command()).await
+    }
+
+    async fn run_command(self) -> anyhow::Result<()> {
         let config = ConfigDir::default_location()?;
         match self.command {
             Command::Serve { .. } => http::serve(config).await?,
@@ -88,6 +93,18 @@ impl Cli {
     }
 }
 
+/// Turns a panic in `work` into an error, so that the process still ends through
+/// `main`, with its exit code and its last log line. The panic hook has logged
+/// the panic itself by then.
+async fn without_unwinding(
+    work: impl Future<Output = anyhow::Result<()>> + Send + 'static,
+) -> anyhow::Result<()> {
+    match tokio::spawn(work).await {
+        Ok(outcome) => outcome,
+        Err(error) => Err(anyhow::anyhow!("stopped by a failure in Parrot: {error}")),
+    }
+}
+
 /// A running server is the only writer of the state, so it is asked to do it.
 /// Holding the lock proves that there is none.
 async fn revoke(config: &ConfigDir) -> anyhow::Result<()> {
@@ -100,4 +117,20 @@ async fn revoke(config: &ConfigDir) -> anyhow::Result<()> {
         Err(error) => return Err(error.into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panic_becomes_an_error() {
+        let outcome = without_unwinding(async { panic!("expected by the test") }).await;
+        let error = outcome.unwrap_err().to_string();
+        assert!(
+            error.starts_with("stopped by a failure in Parrot"),
+            "{error}"
+        );
+        assert!(without_unwinding(async { Ok(()) }).await.is_ok());
+    }
 }

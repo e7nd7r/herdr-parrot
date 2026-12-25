@@ -26,6 +26,9 @@ Code and the Claude app, and signing clients out.
 | Tool            | Description                                                                                                 |
 | --------------- | ----------------------------------------------------------------------------------------------------------- |
 | `list`          | Lists the workspaces, tabs, panes and agents open in Herdr, or those of one `workspace` or one `tab` of it. |
+| `create`        | Creates a workspace in a folder, a tab, or a pane next to another one, with a given name.                   |
+| `rename`        | Renames a workspace, tab or pane.                                                                           |
+| `switch_to`     | Brings a workspace, tab, pane or agent to the front.                                                        |
 | `parrot_status` | Says whether Herdr is reachable, and how many agents it has.                                                |
 
 ## Development
@@ -35,6 +38,7 @@ just check    # formatting, clippy and tests; run it before pushing
 just fmt      # formats the code
 just lint
 just test
+just update-snapshots  # records Herdr's replies again, from a throwaway Herdr; run it after an upgrade
 ```
 
 Tests run against a scripted stand-in for Herdr's socket and never touch a real one. Logs go to

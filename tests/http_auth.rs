@@ -28,7 +28,7 @@ const HOST: (&str, &str) = ("Host", "localhost");
 const PUBLIC_URL: &str = "https://laptop.example.ts.net";
 const CHALLENGE: &str = "Bearer resource_metadata=\"https://laptop.example.ts.net/.well-known/oauth-protected-resource/mcp\"";
 /// Every tool the server offers.
-const TOOLS: [&str; 2] = ["list", "parrot_status"];
+const TOOLS: [&str; 5] = ["create", "list", "parrot_status", "rename", "switch_to"];
 
 /// The endpoint on a free loopback port, in front of a fake Herdr.
 struct Endpoint {

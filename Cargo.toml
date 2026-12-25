@@ -37,6 +37,7 @@ herdr-parrot-macos = { path = "crates/herdr-parrot-macos" }
 
 [dev-dependencies]
 rmcp = { version = "3.13.0", features = ["client"] }
+tokio = { version = "1.54.2", features = ["test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"

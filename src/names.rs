@@ -1,7 +1,7 @@
 //! The one format shared by every name Parrot gives to a workspace, tab, pane
 //! or agent.
 
-use crate::herdr::is_workspace_id;
+use crate::{herdr::is_workspace_id, speech};
 
 /// The format as a regular expression: lowercase letters, digits, `-` and `_`,
 /// starting with a letter, at most 32 characters.
@@ -28,14 +28,24 @@ pub enum NameError {
 
 impl std::error::Error for NameError {}
 
+impl NameError {
+    /// Which rule it breaks, for the log.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Empty => "empty name",
+            Self::BadStart => "name starts badly",
+            Self::BadCharacter => "bad character in name",
+            Self::TooLong => "name too long",
+            Self::LooksLikeId => "name like an id",
+        }
+    }
+}
+
 impl std::fmt::Display for NameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Empty | Self::BadStart | Self::BadCharacter | Self::TooLong => {
-                "Names use lowercase letters, digits, hyphens and underscores, start with a \
-                 letter, and have at most 32 characters, like pergamini-logs."
-            }
-            Self::LooksLikeId => "That name looks like a workspace id; pick another, like w1-api.",
+            Self::Empty | Self::BadStart | Self::BadCharacter | Self::TooLong => speech::NAME_RULE,
+            Self::LooksLikeId => speech::NAME_LIKE_AN_ID,
         })
     }
 }

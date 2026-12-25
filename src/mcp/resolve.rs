@@ -7,13 +7,26 @@
 //! matches are never narrowed down here: acting on a guess could close the
 //! wrong thing.
 
-use crate::herdr::{Agent, Pane, Snapshot, Tab, Workspace};
+use crate::{
+    herdr::{Agent, Pane, Snapshot, Tab, Workspace},
+    speech::{self, Thing, agent_or_unnamed, name_or_unlabeled, with_id},
+};
 
 /// A reference that means no entity or several, explained with the ids to
 /// choose from.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct Unresolved(String);
+#[error("{sentence}")]
+pub struct Unresolved {
+    reason: &'static str,
+    sentence: String,
+}
+
+impl Unresolved {
+    /// Whether nothing or several things matched, for the log.
+    pub(super) fn reason(&self) -> &'static str {
+        self.reason
+    }
+}
 
 /// Finds a workspace by label or id.
 ///
@@ -22,15 +35,15 @@ pub struct Unresolved(String);
 /// When none or several match.
 pub fn workspace<'a>(snapshot: &'a Snapshot, reference: &str) -> Result<&'a Workspace, Unresolved> {
     Search {
-        kind: "workspace",
+        kind: Thing::Workspace,
         scope: None,
         reference,
     }
     .only(
         snapshot.workspaces.iter(),
         |w| w.label() == Some(reference) || w.id == reference,
-        |w| with_id(&name_or_unlabeled(w.label(), "workspace"), &w.id),
-        |w| with_id(&name_or_unlabeled(w.label(), "workspace"), &w.id),
+        |w| with_id(&name_or_unlabeled(w.label(), Thing::Workspace), &w.id),
+        |w| with_id(&name_or_unlabeled(w.label(), Thing::Workspace), &w.id),
     )
 }
 
@@ -45,15 +58,15 @@ pub fn tab<'a>(
     reference: &str,
 ) -> Result<&'a Tab, Unresolved> {
     Search {
-        kind: "tab",
+        kind: Thing::Tab,
         scope: Some(workspace),
         reference,
     }
     .only(
         snapshot.tabs_of(workspace),
         |t| t.label() == Some(reference) || t.id == reference,
-        |t| with_id(&name_or_unlabeled(t.label(), "tab"), &t.id),
-        |t| with_id(&name_or_unlabeled(t.label(), "tab"), &t.id),
+        |t| with_id(&name_or_unlabeled(t.label(), Thing::Tab), &t.id),
+        |t| with_id(&name_or_unlabeled(t.label(), Thing::Tab), &t.id),
     )
 }
 
@@ -64,42 +77,20 @@ pub fn tab<'a>(
 /// When none or several match.
 pub fn pane<'a>(
     snapshot: &'a Snapshot,
-    workspace: &Workspace,
+    workspace: &'a Workspace,
     reference: &str,
 ) -> Result<&'a Pane, Unresolved> {
     let agent_name = |p: &Pane| snapshot.agent_in(p).and_then(Agent::name);
     Search {
-        kind: "pane",
+        kind: Thing::Pane,
         scope: Some(workspace),
         reference,
     }
     .only(
-        snapshot
-            .panes
-            .iter()
-            .filter(|p| p.workspace_id == workspace.id),
+        snapshot.panes_in(workspace),
         |p| p.label() == Some(reference) || p.id == reference || agent_name(p) == Some(reference),
-        |p| with_id(&name_or_unlabeled(p.label(), "pane"), &p.id),
-        |p| {
-            let by_agent = p.label() != Some(reference) && agent_name(p) == Some(reference);
-            let whose = format!("a pane whose agent is {reference}");
-            let name = match p.label() {
-                Some(label) if by_agent => format!("{label}, {whose}"),
-                None if by_agent => whose,
-                label => name_or_unlabeled(label, "pane"),
-            };
-            let agent = match snapshot.agent_in(p) {
-                None => "no agent".to_owned(),
-                // Its name was just said.
-                Some(agent) if by_agent => agent.status.to_string(),
-                Some(agent) => match agent.name() {
-                    Some(name) => format!("agent {name}, {}", agent.status),
-                    None => describe_agent(agent),
-                },
-            };
-            let tab = in_tab(snapshot, &p.tab_id);
-            format!("{name} (id {}, {tab}, {agent})", p.id)
-        },
+        |p| with_id(&name_or_unlabeled(p.label(), Thing::Pane), &p.id),
+        |p| speech::colliding_pane(snapshot, p, reference),
     )
 }
 
@@ -113,12 +104,8 @@ pub fn agent<'a>(
     workspace: &Workspace,
     reference: &str,
 ) -> Result<&'a Agent, Unresolved> {
-    let name = |a: &Agent| match a.name() {
-        Some(name) => name.to_owned(),
-        None => format!("a {}", unnamed(a)),
-    };
     Search {
-        kind: "agent",
+        kind: Thing::Agent,
         scope: Some(workspace),
         reference,
     }
@@ -128,51 +115,14 @@ pub fn agent<'a>(
             .iter()
             .filter(|a| a.workspace_id == workspace.id),
         |a| a.name() == Some(reference) || a.pane_id == reference,
-        |a| with_id(&name(a), &a.pane_id),
-        |a| {
-            let tab = in_tab(snapshot, &a.tab_id);
-            format!("{} (id {}, {tab}, {})", name(a), a.pane_id, a.status)
-        },
+        |a| with_id(&agent_or_unnamed(a), &a.pane_id),
+        |a| speech::colliding_agent(snapshot, a),
     )
-}
-
-/// An agent as `list` shows it: `claude agent backend, working`.
-pub(super) fn describe_agent(agent: &Agent) -> String {
-    match agent.name() {
-        Some(name) => format!("{} {name}, {}", kind_of(agent), agent.status),
-        None => format!("{}, {}", unnamed(agent), agent.status),
-    }
-}
-
-fn unnamed(agent: &Agent) -> String {
-    format!("{} with no agreed name", kind_of(agent))
-}
-
-fn kind_of(agent: &Agent) -> String {
-    match agent.kind.as_deref() {
-        Some(kind) => format!("{kind} agent"),
-        None => "agent".to_owned(),
-    }
-}
-
-fn name_or_unlabeled(label: Option<&str>, kind: &str) -> String {
-    label.map_or_else(|| format!("an unlabeled {kind}"), str::to_owned)
-}
-
-fn with_id(name: &str, id: &str) -> String {
-    format!("{name} (id {id})")
-}
-
-fn in_tab(snapshot: &Snapshot, id: &str) -> String {
-    match snapshot.tabs.iter().find(|t| t.id == id).map(Tab::label) {
-        Some(Some(label)) => format!("tab {label}"),
-        _ => format!("unlabeled tab {id}"),
-    }
 }
 
 /// One lookup: what is wanted, and where.
 struct Search<'a> {
-    kind: &'static str,
+    kind: Thing,
     scope: Option<&'a Workspace>,
     reference: &'a str,
 }
@@ -190,64 +140,22 @@ impl Search<'_> {
         let candidates: Vec<_> = candidates.collect();
         let matching: Vec<_> = candidates.iter().copied().filter(|c| matches(c)).collect();
         match matching.as_slice() {
-            [] => Err(self.miss(candidates.into_iter().map(brief).collect())),
+            [] => {
+                let all = candidates.into_iter().map(brief).collect();
+                Err(Unresolved {
+                    reason: "no match",
+                    sentence: speech::miss(self.kind, self.reference, self.scope, all),
+                })
+            }
             [only] => Ok(only),
-            several => Err(self.collision(several.iter().copied().map(full).collect())),
+            several => {
+                let matching = several.iter().copied().map(full).collect();
+                Err(Unresolved {
+                    reason: "several matches",
+                    sentence: speech::collision(self.kind, self.reference, self.scope, matching),
+                })
+            }
         }
-    }
-
-    fn miss(&self, all: Vec<String>) -> Unresolved {
-        let Self {
-            kind, reference, ..
-        } = self;
-        let place = self.place();
-        let (owner, nothing) = match self.scope {
-            Some(_) => ("Its", "It has no"),
-            None => ("The", "Herdr has no"),
-        };
-        Unresolved(if all.is_empty() {
-            format!("There's no {kind} called {reference}{place}. {nothing} {kind}s.")
-        } else {
-            let all = join(all);
-            format!("There's no {kind} called {reference}{place}. {owner} {kind}s: {all}.")
-        })
-    }
-
-    fn collision(&self, matching: Vec<String>) -> Unresolved {
-        let Self {
-            kind, reference, ..
-        } = self;
-        let place = self.place();
-        let count = match matching.len() {
-            2 => "Two".to_owned(),
-            3 => "Three".to_owned(),
-            n => n.to_string(),
-        };
-        let matching = join(matching);
-        Unresolved(format!(
-            "{count} {kind}s{place} match {reference}: {matching}. Call again with the id of the \
-             one meant."
-        ))
-    }
-
-    fn place(&self) -> String {
-        match self.scope {
-            None => String::new(),
-            Some(workspace) => match workspace.label() {
-                Some(label) => format!(" in {label}"),
-                None => format!(" in unlabeled workspace {}", workspace.id),
-            },
-        }
-    }
-}
-
-/// `a`, `a and b`, or `a, b, and c`.
-fn join(mut items: Vec<String>) -> String {
-    let last = items.pop().unwrap_or_default();
-    match items.as_slice() {
-        [] => last,
-        [first] => format!("{first} and {last}"),
-        several => format!("{}, and {last}", several.join(", ")),
     }
 }
 

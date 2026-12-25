@@ -1,7 +1,7 @@
 ---
 title: "ADR-005: Confirm dangerous actions with server-issued, single-use, short-lived codes"
 date: 2026-12-23
-status: proposed          # proposed while its PR is open; accepted at merge, then never changed
+status: accepted          # accepted at merge, then never changed
 design: DES-004           # the design that made this decision
 supersedes: []            # earlier ADRs this one replaces
 ---

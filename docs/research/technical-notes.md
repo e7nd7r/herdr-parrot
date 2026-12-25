@@ -188,6 +188,28 @@ run. They settle questions from DES-004.
 - **`pane.split` ratio** (source: `split_at`) is the share of the existing
   pane, clamped to 0.1–0.9.
 
+## Folders and processes, Herdr 0.7.5 (2026-12-24)
+
+Measured over the socket on a throwaway `herdr server` with its own home
+folder.
+
+- **A workspace reports no folder**, neither in the reply to
+  `workspace.create` nor in `herdr workspace get`, even when it was created
+  with a `cwd`. Only panes have `cwd` and `foreground_cwd`.
+- **Created without `cwd`**, a workspace started in the folder of the focused
+  workspace's pane, not in the home folder.
+- **`cd` changes both.** After `cd ../out && sleep 100` in a pane, its `cwd`
+  and its `foreground_cwd` both showed the new folder.
+- **Deleted folder**: `cwd` keeps the old path and `foreground_cwd` is null.
+  **Moved folder**: both show the new path.
+- **A `cwd` that does not exist is not refused**: `tab.create` answered
+  normally and the pane started in the home folder.
+- **`pane.process_info`** returns `process_info` with `pane_id`, `shell_pid`,
+  `foreground_process_group_id` and `foreground_processes`, each with `pid`,
+  `name`, `argv0`, `argv`, `cmdline` and `cwd`. At an idle prompt the only
+  foreground process is the shell itself (its `pid` is `shell_pid`); while a
+  command runs, the list holds the command instead.
+
 ## Prior art
 
 | Project | What it does |

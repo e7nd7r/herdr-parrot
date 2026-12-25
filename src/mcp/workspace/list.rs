@@ -5,44 +5,79 @@ use std::fmt::Write;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use super::input::{Raw, Unknown};
 use crate::{
     herdr::{Snapshot, Tab, Workspace},
-    mcp::{
-        ToolError, ToolHerdr,
-        resolve::{self, describe_agent},
-    },
-    speech,
+    mcp::{Done, Tool, ToolError, ToolHerdr, resolve},
+    speech::{self, Thing, listed, listed_agent},
 };
 
 /// What to narrow the list to.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub(super) struct ListInput {
     /// Only this workspace: its name exactly as shown by list, or its id.
-    workspace: Option<String>,
+    #[schemars(with = "Option<String>")]
+    workspace: Raw,
     /// Only this tab of the workspace: its name exactly as shown by list, or
     /// its id. Needs workspace.
-    tab: Option<String>,
+    #[schemars(with = "Option<String>")]
+    tab: Raw,
+    /// The schema says that there are no others.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    unknown: Unknown,
 }
 
-pub(super) async fn list(herdr: ToolHerdr, input: ListInput) -> Result<String, ToolError> {
-    if input.tab.is_some() && input.workspace.is_none() {
-        return Err(ToolError::Refused(speech::WHICH_WORKSPACE_FOR_TAB.into()));
+/// References, to be resolved.
+pub(super) enum ListRequest {
+    Everything,
+    Workspace(String),
+    Tab { workspace: String, tab: String },
+}
+
+impl Tool for ListInput {
+    const NAME: &'static str = "list";
+
+    type Request = ListRequest;
+
+    fn check(&self) -> Result<ListRequest, ToolError> {
+        self.unknown.refuse(Self::NAME)?;
+        let workspace = self.workspace.reference("workspace")?.map(str::to_owned);
+        let tab = self.tab.reference("tab")?.map(str::to_owned);
+        match (workspace, tab) {
+            (None, None) => Ok(ListRequest::Everything),
+            (Some(workspace), None) => Ok(ListRequest::Workspace(workspace)),
+            (Some(workspace), Some(tab)) => Ok(ListRequest::Tab { workspace, tab }),
+            (None, Some(_)) => Err(ToolError::refused(
+                "missing input",
+                speech::WHICH_WORKSPACE_FOR_TAB,
+            )),
+        }
     }
-    let snapshot = herdr.snapshot().await?;
-    let Some(workspace) = input.workspace else {
-        return Ok(everything(&snapshot));
-    };
-    let workspace = resolve::workspace(&snapshot, &workspace)?;
-    let tabs = match input.tab {
-        Some(tab) => vec![resolve::tab(&snapshot, workspace, &tab)?],
-        None => snapshot.tabs_of(workspace).collect(),
-    };
-    Ok(tree(&snapshot, workspace, &tabs))
+
+    async fn run(self, request: ListRequest, herdr: ToolHerdr) -> Result<Done, ToolError> {
+        let snapshot = herdr.snapshot().await?;
+        let text = match request {
+            ListRequest::Everything => everything(&snapshot),
+            ListRequest::Workspace(workspace) => {
+                let workspace = resolve::workspace(&snapshot, &workspace)?;
+                let tabs: Vec<_> = snapshot.tabs_of(workspace).collect();
+                tree(&snapshot, workspace, &tabs)
+            }
+            ListRequest::Tab { workspace, tab } => {
+                let workspace = resolve::workspace(&snapshot, &workspace)?;
+                let tab = resolve::tab(&snapshot, workspace, &tab)?;
+                tree(&snapshot, workspace, &[tab])
+            }
+        };
+        Ok(text.into())
+    }
 }
 
 fn everything(snapshot: &Snapshot) -> String {
     if snapshot.workspaces.is_empty() {
-        return "Herdr has no workspaces.".to_owned();
+        return speech::NO_WORKSPACES.to_owned();
     }
     let trees: Vec<_> = snapshot
         .workspaces
@@ -55,24 +90,15 @@ fn everything(snapshot: &Snapshot) -> String {
 /// `workspace` with `tabs` and their panes, one line each, indented by
 /// containment.
 fn tree(snapshot: &Snapshot, workspace: &Workspace, tabs: &[&Tab]) -> String {
-    let mut text = entity("workspace", workspace.label(), &workspace.id);
+    let mut text = listed(Thing::Workspace, workspace.label(), &workspace.id);
     // Writing to a string cannot fail.
     for tab in tabs {
-        let _ = write!(text, "\n  {}", entity("tab", tab.label(), &tab.id));
+        let _ = write!(text, "\n  {}", listed(Thing::Tab, tab.label(), &tab.id));
         for pane in snapshot.panes_of(tab) {
-            let agent = snapshot
-                .agent_in(pane)
-                .map_or_else(|| "no agent".to_owned(), describe_agent);
-            let pane = entity("pane", pane.label(), &pane.id);
+            let agent = listed_agent(snapshot.agent_in(pane));
+            let pane = listed(Thing::Pane, pane.label(), &pane.id);
             let _ = write!(text, "\n    {pane}: {agent}");
         }
     }
     text
-}
-
-fn entity(kind: &str, label: Option<&str>, id: &str) -> String {
-    match label {
-        Some(label) => format!("{kind} {label} (id {id})"),
-        None => format!("unlabeled {kind} (id {id})"),
-    }
 }

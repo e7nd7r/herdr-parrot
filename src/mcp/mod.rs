@@ -5,7 +5,7 @@ mod status;
 mod tool;
 mod workspace;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use rmcp::{
     ServerHandler,
@@ -16,7 +16,10 @@ use rmcp::{
 
 use crate::herdr::HerdrClient;
 
-pub use tool::{ToolError, ToolHerdr, ToolRunner};
+use tool::FailedCommand;
+pub use tool::{Done, Tool, ToolError, ToolHerdr, ToolRunner};
+pub use workspace::WorkspacePolicy;
+pub(crate) use workspace::expand_home;
 
 /// Sent to every client when it connects.
 const INSTRUCTIONS: &str = "\
@@ -31,6 +34,7 @@ Never rename an agent without asking.";
 #[derive(Debug, Clone)]
 pub struct Parrot {
     tools: ToolRunner,
+    policy: Arc<WorkspacePolicy>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -39,8 +43,19 @@ impl Parrot {
     /// `tool_deadline`.
     #[must_use]
     pub fn new(herdr: HerdrClient, tool_deadline: Duration) -> Self {
+        Self::with_policy(herdr, tool_deadline, WorkspacePolicy::default())
+    }
+
+    /// As [`new`](Self::new), with the workspace tools limited by `policy`.
+    #[must_use]
+    pub fn with_policy(
+        herdr: HerdrClient,
+        tool_deadline: Duration,
+        policy: WorkspacePolicy,
+    ) -> Self {
         Self {
             tools: ToolRunner::new(herdr, tool_deadline),
+            policy: Arc::new(policy),
             // Every module's router is added here; the tools of one that is
             // missing are never offered.
             tool_router: Self::status_router() + Self::workspace_router(),

@@ -61,6 +61,8 @@ pub struct Pane {
     pub workspace_id: String,
     /// The id of its tab.
     pub tab_id: String,
+    /// The folder it works in, when Herdr knows it.
+    pub cwd: Option<String>,
     label: Option<String>,
 }
 
@@ -166,6 +168,19 @@ impl Snapshot {
         self.panes.iter().filter(|pane| pane.tab_id == tab.id)
     }
 
+    /// The panes of every tab of `workspace`.
+    pub fn panes_in<'a>(&'a self, workspace: &'a Workspace) -> impl Iterator<Item = &'a Pane> {
+        self.panes
+            .iter()
+            .filter(|pane| pane.workspace_id == workspace.id)
+    }
+
+    /// The tab with this id.
+    #[must_use]
+    pub fn tab(&self, id: &str) -> Option<&Tab> {
+        self.tabs.iter().find(|tab| tab.id == id)
+    }
+
     /// The agent running in `pane`, if there is one.
     #[must_use]
     pub fn agent_in(&self, pane: &Pane) -> Option<&Agent> {
@@ -234,6 +249,7 @@ mod tests {
             id: "wA:p1".into(),
             workspace_id: "wA".into(),
             tab_id: "wA:t1".into(),
+            cwd: None,
             label: label.map(Into::into),
         };
 

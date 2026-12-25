@@ -25,6 +25,10 @@ test:
 # Everything that must pass before a push; changes no file
 check: (fmt "--check") lint test
 
+# Record the tests' Herdr replies again, from a throwaway server of the installed Herdr
+update-snapshots:
+    python3 {{ quote(justfile_directory() / "tests/fixtures/record.py") }}
+
 # Build and install the herdr-parrot command
 install:
     cargo install --locked --path .
