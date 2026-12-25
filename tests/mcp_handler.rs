@@ -162,6 +162,39 @@ async fn clients_see_what_each_tool_may_change() {
 }
 
 #[tokio::test]
+async fn the_schemas_accept_only_the_inputs_they_list() {
+    let session = Session::start(Parrot::new(HerdrClient::new("/nonexistent"), GENEROUS)).await;
+    let tools = session.client.list_all_tools().await.unwrap();
+    for (tool, inputs) in [
+        (
+            "create",
+            &[
+                "direction",
+                "in",
+                "in_kind",
+                "kind",
+                "name",
+                "pane_name",
+                "path",
+                "percent",
+                "workspace",
+            ][..],
+        ),
+        ("list", &["tab", "workspace"]),
+        ("rename", &["kind", "new_name", "target", "workspace"]),
+        ("switch_to", &["kind", "target", "workspace"]),
+    ] {
+        let schema = tools.iter().find(|t| t.name == tool).unwrap();
+        let schema = json!(schema.input_schema);
+        assert_eq!(schema["additionalProperties"], false, "{tool}");
+        let mut listed: Vec<_> = schema["properties"].as_object().unwrap().keys().collect();
+        listed.sort();
+        assert_eq!(listed, inputs, "{tool}");
+    }
+    session.finish().await;
+}
+
+#[tokio::test]
 async fn status_speaks_version_protocol_and_agent_count() {
     for (protocol, agents, sentence) in [
         (
@@ -273,7 +306,13 @@ where
         self.deadline.unwrap_or(usual)
     }
 
-    async fn run(self, herdr: ToolHerdr) -> Result<Done, ToolError> {
+    type Request = ();
+
+    fn check(&self) -> Result<(), ToolError> {
+        Ok(())
+    }
+
+    async fn run(self, (): (), herdr: ToolHerdr) -> Result<Done, ToolError> {
         (self.run)(herdr).await.map(Done::Full)
     }
 }

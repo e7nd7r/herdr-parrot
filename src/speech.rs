@@ -137,6 +137,15 @@ pub(crate) fn does_not_take(kind: Thing, extra: Extra) -> String {
     format!("A {kind} doesn't take {extra}.")
 }
 
+/// An input was given that the tool does not know under any kind.
+pub(crate) fn unknown_input(tool: &str, input: &str) -> String {
+    let input = capped(input);
+    if input.trim().is_empty() {
+        return format!("{tool} doesn't take an input without a name.");
+    }
+    format!("{tool} doesn't take {input}.")
+}
+
 /// An input the tool cannot do without is missing.
 pub(crate) fn needed(input: &str) -> String {
     format!("I need the {input} for that.")

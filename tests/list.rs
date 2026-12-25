@@ -5,7 +5,9 @@ mod support;
 
 use std::time::Duration;
 
-use common::{Stub, assert_answers_within_its_deadline, assert_says};
+use common::{
+    Stub, assert_answers_within_its_deadline, assert_refuses_unknown_inputs, assert_says,
+};
 use herdr_parrot::{Parrot, herdr::HerdrClient};
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::json;
@@ -139,6 +141,27 @@ async fn list_says_when_nothing_is_open() {
     );
     let result = stub.call("list", json!({})).await;
     assert_says(&result, "Herdr has no workspaces.", false);
+}
+
+#[tokio::test]
+async fn an_input_that_list_does_not_know_refuses_the_whole_call() {
+    let valid = |_: &Stub| json!({ "workspace": "pergamini" });
+    let unknown = [("pane", json!("api")), ("kind", json!("tab"))];
+    assert_refuses_unknown_inputs("list", valid, unknown).await;
+}
+
+#[tokio::test]
+async fn a_blank_filter_counts_as_missing() {
+    let stub = Stub::willing();
+    let result = stub
+        .call("list", json!({ "workspace": "", "tab": " " }))
+        .await;
+    assert_says(&result, &format!("{PERGAMINI}{THE_REST}"), false);
+    let arguments = json!({ "workspace": "pergamini", "tab": "" });
+    assert_says(&stub.call("list", arguments).await, PERGAMINI, false);
+    let arguments = json!({ "workspace": "", "tab": "tests" });
+    let text = "Which workspace is that tab in?";
+    stub.assert_refuses("list", arguments, text).await;
 }
 
 #[tokio::test]

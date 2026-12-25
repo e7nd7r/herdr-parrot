@@ -33,9 +33,16 @@ impl Tool for Create {
         Duration::from_secs(15)
     }
 
-    async fn run(self, herdr: ToolHerdr) -> Result<Done, ToolError> {
+    type Request = CreateRequest;
+
+    fn check(&self) -> Result<CreateRequest, ToolError> {
+        self.input.unknown.refuse(Self::NAME)?;
+        CreateRequest::parse(&self.input)
+    }
+
+    async fn run(self, request: CreateRequest, herdr: ToolHerdr) -> Result<Done, ToolError> {
         let policy = &self.policy;
-        match CreateRequest::parse(&self.input)? {
+        match request {
             CreateRequest::Workspace(new) => workspace(&herdr, policy, &new).await,
             CreateRequest::Tab(new) => tab(&herdr, policy, &new).await,
             CreateRequest::Pane(new) => pane(&herdr, policy, &new).await,

@@ -5,7 +5,7 @@ use serde::{Deserialize, de::IgnoredAny};
 use serde_json::json;
 
 use super::{
-    input::{Raw, no_workspace, which_workspace},
+    input::{Raw, Unknown, no_workspace, which_workspace},
     shared::{Kind, Names, free_among_panes, free_among_tabs, free_among_workspaces, pane_name},
 };
 use crate::{
@@ -15,6 +15,7 @@ use crate::{
 
 /// What to rename, and to what.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub(super) struct RenameInput {
     /// What target is.
     #[schemars(with = "Option<Kind>", required)]
@@ -30,10 +31,14 @@ pub(super) struct RenameInput {
     /// name exactly as shown by list, or its id.
     #[schemars(with = "Option<String>")]
     workspace: Raw,
+    /// The schema says that there are no others.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    unknown: Unknown,
 }
 
 /// A checked request: [`parse`](Self::parse) is the only way to get one.
-struct RenameRequest {
+pub(super) struct RenameRequest {
     target: Target,
     new_name: String,
 }
@@ -97,8 +102,15 @@ impl RenameRequest {
 impl Tool for RenameInput {
     const NAME: &'static str = "rename";
 
-    async fn run(self, herdr: ToolHerdr) -> Result<Done, ToolError> {
-        let request = &RenameRequest::parse(&self)?;
+    type Request = RenameRequest;
+
+    fn check(&self) -> Result<RenameRequest, ToolError> {
+        self.unknown.refuse(Self::NAME)?;
+        RenameRequest::parse(self)
+    }
+
+    async fn run(self, request: RenameRequest, herdr: ToolHerdr) -> Result<Done, ToolError> {
+        let request = &request;
         let new_name = request.name();
         let snapshot = herdr.snapshot().await?;
         // No catch-all arm, for the same reason as above.

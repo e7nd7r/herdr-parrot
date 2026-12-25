@@ -83,6 +83,9 @@ pub trait Tool: Send {
     /// The name in the log.
     const NAME: &'static str;
 
+    /// The inputs once checked.
+    type Request: Send;
+
     /// Longest this call may take. `usual` is the configured limit; a tool
     /// overrides this when its Herdr calls can add up to more, because running
     /// out of time after a command loses what the command did.
@@ -90,8 +93,20 @@ pub trait Tool: Send {
         usual
     }
 
-    /// Does the work.
-    fn run(self, herdr: ToolHerdr) -> impl Future<Output = Result<Done, ToolError>> + Send;
+    /// Checks everything that can be checked on the inputs alone. It comes
+    /// before anything else, so a call with a bad input does nothing at all.
+    ///
+    /// # Errors
+    ///
+    /// A refusal, for the first thing wrong.
+    fn check(&self) -> Result<Self::Request, ToolError>;
+
+    /// Does what was asked for, after the checks that need Herdr or the disk.
+    fn run(
+        self,
+        request: Self::Request,
+        herdr: ToolHerdr,
+    ) -> impl Future<Output = Result<Done, ToolError>> + Send;
 }
 
 /// Runs tools against one Herdr.
@@ -213,7 +228,10 @@ impl ToolRunner {
             client: self.herdr.clone(),
             command_started: Arc::clone(&command_started),
         };
-        let result = timeout(deadline, tool.run(herdr)).await;
+        let result = match tool.check() {
+            Ok(request) => timeout(deadline, tool.run(request, herdr)).await,
+            Err(refusal) => Ok(Err(refusal)),
+        };
         let command_started = command_started.load(Ordering::Relaxed);
 
         let say = |sentence: &str| vec![ContentBlock::text(sentence)];

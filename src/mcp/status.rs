@@ -34,7 +34,13 @@ struct Status;
 impl Tool for Status {
     const NAME: &'static str = "parrot_status";
 
-    async fn run(self, herdr: ToolHerdr) -> Result<Done, ToolError> {
+    type Request = ();
+
+    fn check(&self) -> Result<(), ToolError> {
+        Ok(())
+    }
+
+    async fn run(self, (): (), herdr: ToolHerdr) -> Result<Done, ToolError> {
         let info = herdr.ping().await?;
         if info.protocol < MIN_PROTOCOL {
             return Err(HerdrError::UnsupportedProtocol {

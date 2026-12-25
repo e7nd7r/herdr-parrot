@@ -5,7 +5,7 @@ use serde::{Deserialize, de::IgnoredAny};
 use serde_json::json;
 
 use super::{
-    input::{Raw, no_workspace, which_workspace},
+    input::{Raw, Unknown, no_workspace, which_workspace},
     shared::pane_name,
 };
 use crate::{
@@ -15,6 +15,7 @@ use crate::{
 
 /// What to bring to the front.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub(super) struct SwitchToInput {
     /// What target is.
     #[schemars(with = "Option<Kind>", required)]
@@ -27,6 +28,18 @@ pub(super) struct SwitchToInput {
     /// its name exactly as shown by list, or its id.
     #[schemars(with = "Option<String>")]
     workspace: Raw,
+    /// The schema says that there are no others.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    unknown: Unknown,
+}
+
+/// A checked request, with references to be resolved.
+pub(super) struct SwitchToRequest {
+    kind: Kind,
+    target: String,
+    /// The workspace itself, or the one the target is in.
+    scope: String,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -42,7 +55,10 @@ enum Kind {
 impl Tool for SwitchToInput {
     const NAME: &'static str = "switch_to";
 
-    async fn run(self, herdr: ToolHerdr) -> Result<Done, ToolError> {
+    type Request = SwitchToRequest;
+
+    fn check(&self) -> Result<SwitchToRequest, ToolError> {
+        self.unknown.refuse(Self::NAME)?;
         let kind = self
             .kind
             .one_of(speech::KINDS_AND_AGENT)?
@@ -55,7 +71,19 @@ impl Tool for SwitchToInput {
             }
             Kind::Tab | Kind::Pane | Kind::Agent => which_workspace(&self.workspace)?,
         };
+        Ok(SwitchToRequest {
+            kind,
+            target: target.to_owned(),
+            scope: scope.to_owned(),
+        })
+    }
 
+    async fn run(self, request: SwitchToRequest, herdr: ToolHerdr) -> Result<Done, ToolError> {
+        let SwitchToRequest {
+            kind,
+            target,
+            scope,
+        } = &request;
         let snapshot = &herdr.snapshot().await?;
         let workspace = resolve::workspace(snapshot, scope)?;
         let (method, params, front) = match kind {

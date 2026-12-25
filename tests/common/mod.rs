@@ -230,6 +230,26 @@ impl Stub {
     }
 }
 
+/// Requires each `unknown` input, added to `valid` ones, to be refused by name
+/// before Herdr is asked anything.
+pub async fn assert_refuses_unknown_inputs<const N: usize>(
+    tool: &'static str,
+    valid: impl Fn(&Stub) -> Value,
+    unknown: [(&str, Value); N],
+) {
+    let stub = Stub::willing();
+    for (name, value) in unknown {
+        let mut arguments = valid(&stub);
+        arguments[name] = value;
+        let text = format!("{tool} doesn't take {name}.");
+        stub.assert_refuses(tool, arguments, &text).await;
+    }
+    assert!(stub.herdr.methods().is_empty());
+    // Without them the same call goes through.
+    let result = stub.call(tool, valid(&stub)).await;
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+}
+
 /// Calls one tool on a fresh connection.
 pub async fn call(parrot: Parrot, tool: &'static str, arguments: Value) -> CallToolResult {
     let (server_io, client_io) = tokio::io::duplex(4096);
@@ -303,5 +323,6 @@ pub async fn assert_schema(tool: &str, required: Value, kinds: Value) -> Value {
     let schema = json!(tool.input_schema);
     assert_eq!(schema["required"], required);
     assert_eq!(schema["properties"]["kind"]["enum"], kinds);
+    assert_eq!(schema["additionalProperties"], false);
     schema
 }

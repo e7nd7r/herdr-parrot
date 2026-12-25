@@ -4,8 +4,8 @@ mod common;
 mod support;
 
 use common::{
-    Stub, UNCONFIRMED, assert_answers_within_its_deadline, assert_says, assert_schema, garbled,
-    running, said, with,
+    Stub, UNCONFIRMED, assert_answers_within_its_deadline, assert_refuses_unknown_inputs,
+    assert_says, assert_schema, garbled, running, said, with,
 };
 use serde_json::{Value, json};
 
@@ -97,7 +97,9 @@ async fn an_input_that_is_missing_wrong_or_out_of_place_is_refused_in_words() {
             tab(json!({ "target": null })),
             "I need the target for that.",
         ),
+        (tab(json!({ "target": "" })), "I need the target for that."),
         (tab(json!({ "workspace": null })), which),
+        (tab(json!({ "workspace": "" })), which),
         (tab(json!({ "kind": "agent", "workspace": null })), which),
         (
             tab(json!({ "kind": "window" })),
@@ -112,6 +114,13 @@ async fn an_input_that_is_missing_wrong_or_out_of_place_is_refused_in_words() {
         stub.assert_refuses("switch_to", arguments, text).await;
     }
     assert!(stub.herdr.methods().is_empty());
+}
+
+#[tokio::test]
+async fn an_input_that_switch_to_does_not_know_refuses_the_whole_call() {
+    let valid = |_: &Stub| switch_to("pane", "api");
+    let unknown = [("tab", json!("tests")), ("focus", json!(true))];
+    assert_refuses_unknown_inputs("switch_to", valid, unknown).await;
 }
 
 #[tokio::test]

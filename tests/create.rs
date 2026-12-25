@@ -11,8 +11,9 @@ use std::{
 };
 
 use common::{
-    NAME_RULE, REFUSED, Stub, UNCONFIRMED, assert_answers_within_its_deadline, assert_says,
-    assert_schema, garbled, new_ids, running, said, with,
+    NAME_RULE, REFUSED, Stub, UNCONFIRMED, assert_answers_within_its_deadline,
+    assert_refuses_unknown_inputs, assert_says, assert_schema, garbled, new_ids, running, said,
+    with,
 };
 use herdr_parrot::herdr::HerdrClient;
 use serde_json::{Value, json};
@@ -508,6 +509,66 @@ async fn an_input_that_the_kind_does_not_take_is_refused() {
         ),
     ] {
         stub.assert_refuses("create", arguments, text).await;
+    }
+    assert!(stub.herdr.methods().is_empty());
+}
+
+#[tokio::test]
+async fn an_input_that_create_does_not_know_refuses_the_whole_call() {
+    let unknown = || {
+        [
+            ("cwd", json!("/etc")),
+            ("folder", json!("/etc")),
+            ("focus", json!(true)),
+            ("ratio", Value::Null),
+        ]
+    };
+    let workspace = |stub: &Stub| new_workspace(stub, json!({}));
+    assert_refuses_unknown_inputs("create", workspace, unknown()).await;
+    assert_refuses_unknown_inputs("create", |_| new_tab(json!({})), unknown()).await;
+    assert_refuses_unknown_inputs("create", |_| new_pane(json!({})), unknown()).await;
+
+    let stub = Stub::willing();
+    let long = "x".repeat(65);
+    let shown = format!("create doesn't take {}….", &long[..64]);
+    for (name, text) in [
+        (long.as_str(), shown.as_str()),
+        ("a\nb", "create doesn't take a b."),
+        ("", "create doesn't take an input without a name."),
+    ] {
+        let mut arguments = new_tab(json!({}));
+        arguments[name] = json!(1);
+        stub.assert_refuses("create", arguments, text).await;
+    }
+}
+
+#[tokio::test]
+async fn blank_text_is_no_name_and_no_reference() {
+    let stub = Stub::willing();
+    let which = "Which workspace? I need it for that.";
+    let next = "Next to which tab or pane? Tell me which, and whether it's a tab or a pane.";
+    for blank in ["", "  ", "\n"] {
+        for (arguments, text) in [
+            (
+                new_workspace(&stub, json!({ "name": blank })),
+                "I need the name for that.",
+            ),
+            (
+                new_tab(json!({ "name": blank })),
+                "I need the name for that.",
+            ),
+            (
+                new_pane(json!({ "name": blank })),
+                "I need the name for that.",
+            ),
+            // Taken as missing, it would give the pane a name nobody asked for.
+            (new_tab(json!({ "pane_name": blank })), NAME_RULE),
+            (new_tab(json!({ "workspace": blank })), which),
+            (new_pane(json!({ "workspace": blank })), which),
+            (new_pane(json!({ "in": blank })), next),
+        ] {
+            stub.assert_refuses("create", arguments, text).await;
+        }
     }
     assert!(stub.herdr.methods().is_empty());
 }

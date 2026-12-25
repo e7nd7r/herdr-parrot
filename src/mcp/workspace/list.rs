@@ -5,7 +5,7 @@ use std::fmt::Write;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::input::Raw;
+use super::input::{Raw, Unknown};
 use crate::{
     herdr::{Snapshot, Tab, Workspace},
     mcp::{Done, Tool, ToolError, ToolHerdr, resolve},
@@ -13,7 +13,8 @@ use crate::{
 };
 
 /// What to narrow the list to.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub(super) struct ListInput {
     /// Only this workspace: its name exactly as shown by list, or its id.
     #[schemars(with = "Option<String>")]
@@ -22,30 +23,55 @@ pub(super) struct ListInput {
     /// its id. Needs workspace.
     #[schemars(with = "Option<String>")]
     tab: Raw,
+    /// The schema says that there are no others.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    unknown: Unknown,
+}
+
+/// References, to be resolved.
+pub(super) enum ListRequest {
+    Everything,
+    Workspace(String),
+    Tab { workspace: String, tab: String },
 }
 
 impl Tool for ListInput {
     const NAME: &'static str = "list";
 
-    async fn run(self, herdr: ToolHerdr) -> Result<Done, ToolError> {
-        let workspace = self.workspace.text("workspace")?;
-        let tab = self.tab.text("tab")?;
-        if tab.is_some() && workspace.is_none() {
-            return Err(ToolError::refused(
+    type Request = ListRequest;
+
+    fn check(&self) -> Result<ListRequest, ToolError> {
+        self.unknown.refuse(Self::NAME)?;
+        let workspace = self.workspace.reference("workspace")?.map(str::to_owned);
+        let tab = self.tab.reference("tab")?.map(str::to_owned);
+        match (workspace, tab) {
+            (None, None) => Ok(ListRequest::Everything),
+            (Some(workspace), None) => Ok(ListRequest::Workspace(workspace)),
+            (Some(workspace), Some(tab)) => Ok(ListRequest::Tab { workspace, tab }),
+            (None, Some(_)) => Err(ToolError::refused(
                 "missing input",
                 speech::WHICH_WORKSPACE_FOR_TAB,
-            ));
+            )),
         }
+    }
+
+    async fn run(self, request: ListRequest, herdr: ToolHerdr) -> Result<Done, ToolError> {
         let snapshot = herdr.snapshot().await?;
-        let Some(workspace) = workspace else {
-            return Ok(everything(&snapshot).into());
+        let text = match request {
+            ListRequest::Everything => everything(&snapshot),
+            ListRequest::Workspace(workspace) => {
+                let workspace = resolve::workspace(&snapshot, &workspace)?;
+                let tabs: Vec<_> = snapshot.tabs_of(workspace).collect();
+                tree(&snapshot, workspace, &tabs)
+            }
+            ListRequest::Tab { workspace, tab } => {
+                let workspace = resolve::workspace(&snapshot, &workspace)?;
+                let tab = resolve::tab(&snapshot, workspace, &tab)?;
+                tree(&snapshot, workspace, &[tab])
+            }
         };
-        let workspace = resolve::workspace(&snapshot, workspace)?;
-        let tabs = match tab {
-            Some(tab) => vec![resolve::tab(&snapshot, workspace, tab)?],
-            None => snapshot.tabs_of(workspace).collect(),
-        };
-        Ok(tree(&snapshot, workspace, &tabs).into())
+        Ok(text.into())
     }
 }
 

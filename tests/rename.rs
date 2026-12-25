@@ -4,8 +4,8 @@ mod common;
 mod support;
 
 use common::{
-    NAME_RULE, Stub, UNCONFIRMED, assert_answers_within_its_deadline, assert_says, assert_schema,
-    garbled, running, with,
+    NAME_RULE, Stub, UNCONFIRMED, assert_answers_within_its_deadline,
+    assert_refuses_unknown_inputs, assert_says, assert_schema, garbled, running, with,
 };
 use serde_json::{Value, json};
 
@@ -169,6 +169,15 @@ async fn an_input_that_is_missing_wrong_or_out_of_place_is_refused_in_words() {
             tab(json!({ "target": null })),
             "I need the target for that.",
         ),
+        (tab(json!({ "target": "" })), "I need the target for that."),
+        (
+            tab(json!({ "new_name": " " })),
+            "I need the new name for that.",
+        ),
+        (
+            tab(json!({ "workspace": "" })),
+            "Which workspace? I need it for that.",
+        ),
         (
             tab(json!({ "new_name": null })),
             "I need the new name for that.",
@@ -198,6 +207,13 @@ async fn an_input_that_is_missing_wrong_or_out_of_place_is_refused_in_words() {
         stub.assert_refuses("rename", arguments, text).await;
     }
     assert!(stub.herdr.methods().is_empty());
+}
+
+#[tokio::test]
+async fn an_input_that_rename_does_not_know_refuses_the_whole_call() {
+    let valid = |_: &Stub| rename("tab", "tests", "checks");
+    let unknown = [("pane_name", json!("x")), ("name", json!("x"))];
+    assert_refuses_unknown_inputs("rename", valid, unknown).await;
 }
 
 #[tokio::test]

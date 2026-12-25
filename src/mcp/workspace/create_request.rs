@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     folder::GivenFolder,
-    input::{Raw, no_workspace, which_workspace},
+    input::{Raw, Unknown, no_workspace, which_workspace},
     shared::{Kind, Names},
 };
 use crate::{
@@ -19,6 +19,7 @@ use crate::{
 
 /// What to create, and where.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub(super) struct CreateInput {
     /// What to create.
     #[schemars(with = "Option<Kind>", required)]
@@ -54,6 +55,10 @@ pub(super) struct CreateInput {
     /// from 10 to 90; 30 makes a small pane. Half by default.
     #[schemars(with = "Option<u8>", range(min = 10, max = 90))]
     percent: Raw,
+    /// The schema says that there are no others.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub(super) unknown: Unknown,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -211,7 +216,7 @@ impl NewPane {
         let next_to_what = || ToolError::refused("missing input", speech::NEXT_TO_WHAT);
         let place = input.in_kind.one_of(speech::NEXT_TO_WHAT)?;
         let place = place.ok_or_else(next_to_what)?;
-        let next_to = input.r#in.text("tab or pane to go next to")?;
+        let next_to = input.r#in.reference("tab or pane to go next to")?;
         let next_to = next_to.ok_or_else(next_to_what)?;
         names::validate(name)?;
         let direction = input.direction.one_of(speech::DIRECTIONS)?;
@@ -242,7 +247,7 @@ impl CreateInput {
     /// An input that has no effect is refused: ignored, the assistant would
     /// report something other than what the user asked for.
     fn refuse_pane_name(&self, kind: Thing) -> Result<(), ToolError> {
-        refuse_given(kind, &[(&self.pane_name, Extra::PaneName)])
+        refuse_given(kind, &[(self.pane_name.is_given(), Extra::PaneName)])
     }
 
     /// As [`refuse_pane_name`](Self::refuse_pane_name), for what places a pane.
@@ -250,17 +255,17 @@ impl CreateInput {
         refuse_given(
             kind,
             &[
-                (&self.r#in, Extra::Neighbour),
-                (&self.in_kind, Extra::Neighbour),
-                (&self.direction, Extra::Direction),
-                (&self.percent, Extra::Percent),
+                (self.r#in.is_given_reference(), Extra::Neighbour),
+                (self.in_kind.is_given(), Extra::Neighbour),
+                (self.direction.is_given(), Extra::Direction),
+                (self.percent.is_given(), Extra::Percent),
             ],
         )
     }
 }
 
-fn refuse_given(kind: Thing, inputs: &[(&Raw, Extra)]) -> Result<(), ToolError> {
-    match inputs.iter().find(|(input, _)| input.is_given()) {
+fn refuse_given(kind: Thing, inputs: &[(bool, Extra)]) -> Result<(), ToolError> {
+    match inputs.iter().find(|(is_given, _)| *is_given) {
         Some((_, extra)) => Err(ToolError::refused(
             "input of another kind",
             speech::does_not_take(kind, *extra),
