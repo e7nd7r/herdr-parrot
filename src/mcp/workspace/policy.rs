@@ -18,16 +18,22 @@ pub struct WorkspacePolicy {
 impl Default for WorkspacePolicy {
     /// The home folder as the only root, its `.ssh` denied, at most 128 panes.
     fn default() -> Self {
-        let home = std::env::home_dir().unwrap_or_default();
-        Self {
-            denied: vec![home.join(".ssh")],
-            roots: vec![home],
-            max_panes: 128,
-        }
+        Self::for_home(std::env::home_dir())
     }
 }
 
 impl WorkspacePolicy {
+    /// Without a home folder nothing is allowed. An empty path must not stand in
+    /// for it: every path starts with that one.
+    fn for_home(home: Option<PathBuf>) -> Self {
+        let home = home.filter(|home| home.is_absolute());
+        Self {
+            denied: home.iter().map(|home| home.join(".ssh")).collect(),
+            roots: home.into_iter().collect(),
+            max_panes: 128,
+        }
+    }
+
     /// Whether something may start in `folder`, which must be canonical.
     ///
     /// The lists are resolved on every check, not once: a folder in them may be
@@ -64,6 +70,18 @@ pub(crate) fn expand_home(path: &str, home: Option<&Path>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn without_a_home_folder_nothing_is_allowed() {
+        for home in [None, Some(PathBuf::new())] {
+            let policy = WorkspacePolicy::for_home(home);
+            assert!(!policy.allows(Path::new("/")).await);
+            assert!(!policy.allows(Path::new("/tmp")).await);
+        }
+        let policy = WorkspacePolicy::for_home(Some("/home/polly".into()));
+        assert!(policy.allows(Path::new("/home/polly/x")).await);
+        assert!(!policy.allows(Path::new("/home/polly/.ssh")).await);
+    }
 
     #[test]
     fn only_a_leading_tilde_is_expanded() {
