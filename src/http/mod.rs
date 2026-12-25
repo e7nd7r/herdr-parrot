@@ -6,11 +6,13 @@ mod guard;
 mod headers;
 
 use std::{
+    io,
+    pin::pin,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use axum::{Router, extract::Request, middleware, middleware::Next, response::Response};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -19,6 +21,7 @@ use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
     sync::oneshot,
+    task::JoinSet,
     time::sleep,
 };
 
@@ -47,12 +50,13 @@ const HEADER_LIMIT: Duration = Duration::from_secs(10);
 /// `ExitTimeOut` in the `LaunchAgent`, or launchd kills the process first.
 const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
-/// Checks the configuration, then serves until Ctrl-C or SIGTERM. Requests in
-/// flight then get [`DRAIN_LIMIT`] to finish.
+/// Checks the configuration, then serves until Ctrl-C, SIGTERM or a failure it
+/// cannot recover from. Requests in flight then get [`DRAIN_LIMIT`] to finish.
 ///
 /// # Errors
 ///
-/// When the configuration is unsafe or unusable, or the address is taken.
+/// When the configuration is unsafe or unusable, the address is taken, or a
+/// part of the server failed.
 pub async fn serve(config: ConfigDir) -> anyhow::Result<()> {
     let folder = config.path();
     state::check_startup(folder)?;
@@ -88,20 +92,48 @@ pub async fn serve(config: ConfigDir) -> anyhow::Result<()> {
     let app = app
         .layer(middleware::from_fn(track_requests))
         .into_make_service_with_connect_info::<Peer>();
-    let (stopping, drain_started) = oneshot::channel();
-    let stop = async {
-        told_to_stop().await;
-        let _ = stopping.send(());
+    let (stop, stopped) = oneshot::channel();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async {
+        let _ = stopped.await;
+    });
+    // In a task of its own, a panic there does not cut off requests in flight.
+    let mut background = JoinSet::new();
+    background.spawn(control.run(oauth));
+    supervise(server.into_future(), stop, background, told_to_stop()).await
+}
+
+/// Runs `server` until `told_to_stop` ends or a task in `background` does, which
+/// none should. Then it uses `stop`, and gives `server` [`DRAIN_LIMIT`] to end.
+async fn supervise(
+    server: impl Future<Output = io::Result<()>>,
+    stop: oneshot::Sender<()>,
+    mut background: JoinSet<()>,
+    told_to_stop: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
+    let mut server = pin!(server);
+    let outcome = tokio::select! {
+        ended = &mut server => return Ok(ended?),
+        () = told_to_stop => Ok(()),
+        Some(ended) = background.join_next() => Err(match ended {
+            Ok(()) => anyhow!("a background task ended"),
+            Err(error) => anyhow!("a background task failed: {error}"),
+        }),
     };
-    // Dropping the losing branches closes and removes the control socket.
+    if let Err(error) = &outcome {
+        // Before the wait for requests in flight, during which the process may
+        // still be killed.
+        tracing::error!(%error, "cannot go on; stopping");
+    }
+    let _ = stop.send(());
     tokio::select! {
-        served = axum::serve(listener, app).with_graceful_shutdown(stop) => served?,
-        () = control.run(oauth) => {}
-        () = overdue(drain_started) => {
+        ended = server => ended?,
+        () = sleep(DRAIN_LIMIT) => {
             tracing::warn!("stopping with requests unfinished after {DRAIN_LIMIT:?}");
         }
     }
-    Ok(())
+    // Dropping the control socket's task closes and removes the socket.
+    background.shutdown().await;
+    outcome
 }
 
 /// The whole endpoint. Serve it with the peer's address as connection info,
@@ -182,15 +214,6 @@ fn logged(text: &[u8]) -> String {
     format!("\"{shown}\"")
 }
 
-/// Ends [`DRAIN_LIMIT`] after `drain_started`.
-async fn overdue(drain_started: oneshot::Receiver<()>) {
-    if drain_started.await.is_err() {
-        // The server ended by itself, which another branch reports.
-        std::future::pending::<()>().await;
-    }
-    sleep(DRAIN_LIMIT).await;
-}
-
 /// Ends on Ctrl-C, or on SIGTERM, which is how service managers stop a process.
 async fn told_to_stop() {
     tokio::select! {
@@ -210,5 +233,52 @@ async fn received(kind: SignalKind) {
             tracing::error!("cannot listen for signal {}: {e}", kind.as_raw_value());
             std::future::pending::<()>().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+
+    use super::*;
+
+    /// A server that takes `drain` to end once told to stop.
+    async fn draining(stopped: oneshot::Receiver<()>, drain: Duration) -> io::Result<()> {
+        stopped.await.unwrap();
+        sleep(drain).await;
+        Ok(())
+    }
+
+    /// Supervises a server with one background task; returns the outcome and
+    /// the seconds until it ended.
+    async fn supervised(
+        drain: Duration,
+        task: impl Future<Output = ()> + Send + 'static,
+        told_to_stop: impl Future<Output = ()>,
+    ) -> (anyhow::Result<()>, u64) {
+        let (stop, stopped) = oneshot::channel();
+        let mut background = JoinSet::new();
+        background.spawn(task);
+        let started = tokio::time::Instant::now();
+        let outcome = supervise(draining(stopped, drain), stop, background, told_to_stop).await;
+        (outcome, started.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_in_the_background_ends_the_server_after_its_requests() {
+        let two = Duration::from_secs(2);
+        let task = async { panic!("expected by the test") };
+        let (outcome, seconds) = supervised(two, task, pending()).await;
+        let error = outcome.unwrap_err().to_string();
+        assert!(error.contains("panicked"), "{error}");
+        assert_eq!(seconds, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_get_a_limited_time_to_finish() {
+        let hour = Duration::from_hours(1);
+        let (outcome, seconds) = supervised(hour, pending(), async {}).await;
+        assert!(outcome.is_ok());
+        assert_eq!(seconds, DRAIN_LIMIT.as_secs());
     }
 }

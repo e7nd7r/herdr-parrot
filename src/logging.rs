@@ -5,6 +5,8 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError},
+    thread,
+    time::Duration,
 };
 
 use file_rotate::{ContentLimit, FileRotate, compression::Compression, suffix::AppendCount};
@@ -52,7 +54,7 @@ pub fn init(file: Option<&Path>) -> io::Result<()> {
     let for_panics = log.clone();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
-        for_panics.write_unless_busy(&format!("{panic}\n"));
+        for_panics.write_panic(&format!("{panic}\n"));
         default_hook(panic);
     }));
     subscriber(&directives, move || log.clone()).init();
@@ -122,14 +124,29 @@ impl SharedLog {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// For the panic hook, which may run while this thread holds the lock.
-    fn write_unless_busy(&self, text: &str) {
-        let mut log = match self.0.try_lock() {
-            Ok(log) => log,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return,
-        };
-        let _ = log.write_all(text.as_bytes());
+    /// For the panic hook, which may run while this thread holds the lock, so
+    /// it cannot simply wait for it.
+    fn write_panic(&self, text: &str) {
+        // Usually another thread is writing a line, which takes no time. The
+        // panic may end the process, so it is worth being written before this
+        // returns.
+        for _ in 0..100 {
+            let mut log = match self.0.try_lock() {
+                Ok(log) => log,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+            };
+            let _ = log.write_all(text.as_bytes());
+            return;
+        }
+        // This thread must be the one that holds it, and lets go only once the
+        // hook has returned.
+        let (mut log, text) = (self.clone(), text.to_owned());
+        let writer = thread::Builder::new();
+        let _ = writer.spawn(move || log.write_all(text.as_bytes()));
     }
 }
 
@@ -277,6 +294,40 @@ mod tests {
         let files = folder.files();
         assert_eq!(files[0], ("p.log".to_owned(), "line 10\n".to_owned()));
         assert!(files.len() <= 5, "{files:?}");
+    }
+
+    #[test]
+    fn a_panic_is_logged_even_while_the_log_is_in_use() {
+        let folder = Folder::new();
+        let log = LogFile::open(&folder.log(), 1000).unwrap();
+        let log = SharedLog(Arc::new(Mutex::new(log)));
+        let logged = || fs::read_to_string(folder.log()).unwrap();
+
+        // Another thread is writing.
+        let busy = log.clone();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let writer = thread::spawn(move || {
+            let _guard = busy.lock();
+            locked.send(()).unwrap();
+            thread::sleep(Duration::from_millis(20));
+        });
+        is_locked.recv().unwrap();
+        log.write_panic("first\n");
+        assert_eq!(logged(), "first\n");
+        writer.join().unwrap();
+
+        // This thread is.
+        let guard = log.lock();
+        log.write_panic("second\n");
+        assert_eq!(logged(), "first\n");
+        drop(guard);
+        for _ in 0..1000 {
+            if logged() == "first\nsecond\n" {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("not logged: {:?}", logged());
     }
 
     #[test]
