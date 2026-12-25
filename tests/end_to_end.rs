@@ -203,6 +203,18 @@ async fn a_client_connects_calls_the_tool_and_ctrl_c_ends_the_server() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_deadline_too_short_for_create_is_warned_about() {
+    let (home, herdr) = (Home::initialized(), herdr());
+    for (configured, warned) in [(14, true), (15, false)] {
+        let settings = format!("tool_deadline_secs = {configured}\n");
+        std::fs::write(home.file("config.toml"), settings).unwrap();
+        let (_, log) = Server::start(&home, &herdr, None).interrupt();
+        let warning = "tool_deadline_secs is 14, but create gets 15s";
+        assert_eq!(log.contains(warning), warned, "{log}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn auth_commands_reach_the_running_server() {
     let (home, herdr) = (Home::initialized(), herdr());
     home.write_refresh_token("REFRESH");

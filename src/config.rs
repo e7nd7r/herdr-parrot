@@ -47,7 +47,7 @@ allowed_hosts = []
 # there, so list only hosts you trust.
 oauth_client_hosts = ["claude.ai", "claude.com"]
 
-# Longest a tool may take, in seconds.
+# Longest a tool may take, in seconds. Creating something gets at least 15.
 tool_deadline_secs = 10
 
 # Largest reply accepted from Herdr, in megabytes.

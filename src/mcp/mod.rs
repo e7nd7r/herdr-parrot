@@ -18,7 +18,7 @@ use crate::herdr::HerdrClient;
 
 pub use tool::{Done, Tool, ToolError, ToolHerdr, ToolRunner};
 pub use workspace::WorkspacePolicy;
-pub(crate) use workspace::expand_home;
+pub(crate) use workspace::{CREATE_MIN_DEADLINE, expand_home};
 
 /// Sent to every client when it connects.
 const INSTRUCTIONS: &str = "\

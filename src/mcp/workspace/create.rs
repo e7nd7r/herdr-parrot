@@ -19,6 +19,11 @@ use crate::{
     speech::{self, Made, Unnamed},
 };
 
+/// Least time `create` gets. It is longer than the four Herdr calls of a new
+/// workspace can take together: running out of time after the first command
+/// would lose what was made.
+pub(crate) const MIN_DEADLINE: Duration = Duration::from_secs(15);
+
 pub(super) struct Create {
     pub(super) input: CreateInput,
     pub(super) policy: Arc<WorkspacePolicy>,
@@ -28,10 +33,8 @@ impl Tool for Create {
     const NAME: &'static str = "create";
     const ONE_AT_A_TIME: bool = true;
 
-    /// Longer than the four Herdr calls of a new workspace can take together:
-    /// running out of time after the first command would lose what was made.
-    fn deadline(&self, _usual: Duration) -> Duration {
-        Duration::from_secs(15)
+    fn deadline(&self, usual: Duration) -> Duration {
+        usual.max(MIN_DEADLINE)
     }
 
     type Request = CreateRequest;
@@ -264,5 +267,22 @@ impl Naming {
 
     fn partial(&self, made: &str) -> Done {
         Done::Partial(speech::made_but_unnamed(made, &self.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_configured_deadline_counts_only_when_it_is_longer() {
+        let create = Create {
+            input: serde_json::from_value(json!({})).unwrap(),
+            policy: Arc::default(),
+        };
+        for (configured, used) in [(5, 15), (15, 15), (30, 30)] {
+            let deadline = create.deadline(Duration::from_secs(configured));
+            assert_eq!(deadline, Duration::from_secs(used));
+        }
     }
 }
