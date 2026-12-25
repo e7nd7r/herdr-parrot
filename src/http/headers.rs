@@ -25,6 +25,7 @@ use axum::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
+    sync::watch,
     time::{Sleep, sleep},
 };
 
@@ -33,6 +34,9 @@ use tokio::{
 pub(super) struct TimedListener {
     pub(super) listener: TcpListener,
     pub(super) limit: Duration,
+    /// Every connection holds a copy, so the sender sees it closed once this
+    /// listener and all its connections are gone.
+    pub(super) open: watch::Receiver<()>,
 }
 
 impl Listener for TimedListener {
@@ -47,6 +51,7 @@ impl Listener for TimedListener {
             due: None,
             due_since: 0,
             progress: Progress::default(),
+            _open: self.open.clone(),
         };
         (timed, peer)
     }
@@ -110,6 +115,7 @@ pub(super) struct TimedStream {
     /// The progress when `due` was last valid.
     due_since: usize,
     progress: Progress,
+    _open: watch::Receiver<()>,
 }
 
 impl AsyncRead for TimedStream {
@@ -206,6 +212,7 @@ mod tests {
         let listener = TimedListener {
             listener,
             limit: LIMIT,
+            open: watch::channel(()).1,
         };
         tokio::spawn(async move { axum::serve(listener, app).await });
         TcpStream::connect(addr).await.unwrap()

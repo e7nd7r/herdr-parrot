@@ -7,22 +7,28 @@ mod headers;
 
 use std::{
     io,
-    pin::pin,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, anyhow};
-use axum::{Router, extract::Request, middleware, middleware::Next, response::Response};
+use axum::{
+    Router,
+    extract::{Request, connect_info::Connected},
+    middleware,
+    middleware::Next,
+    response::Response,
+    serve::IncomingStream,
+};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
-    sync::oneshot,
+    sync::{oneshot, watch},
     task::JoinSet,
-    time::sleep,
+    time::timeout,
 };
 
 use crate::{
@@ -76,38 +82,57 @@ pub async fn serve(config: ConfigDir) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot listen on {}", settings.listen))?;
     tracing::info!("listening on http://{}", listener.local_addr()?);
+    let app = app.layer(middleware::from_fn(track_requests));
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async {
+        control.run(oauth).await;
+        Ok(())
+    });
+    run::<Peer>(listener, app, tasks, told_to_stop()).await
+}
+
+/// Answers requests with `app` until `told_to_stop` ends or one of the server's
+/// tasks does: `tasks`, and the one added here, which accepts connections.
+/// `P` is what `app` learns about the peer.
+async fn run<P>(
+    listener: TcpListener,
+    app: Router,
+    mut tasks: JoinSet<io::Result<()>>,
+    told_to_stop: impl Future<Output = ()>,
+) -> anyhow::Result<()>
+where
+    P: for<'a> Connected<IncomingStream<'a, TimedListener>>,
+{
+    let (connections, open) = watch::channel(());
     let listener = TimedListener {
         listener,
         limit: HEADER_LIMIT,
+        open,
     };
-    let app = app
-        .layer(middleware::from_fn(track_requests))
-        .into_make_service_with_connect_info::<Peer>();
     let (stop, stopped) = oneshot::channel();
-    let server = axum::serve(listener, app).with_graceful_shutdown(async {
-        let _ = stopped.await;
-    });
+    let server = axum::serve(listener, app.into_make_service_with_connect_info::<P>())
+        .with_graceful_shutdown(async {
+            let _ = stopped.await;
+        });
     // In a task of its own, a panic there does not cut off requests in flight.
-    let mut background = JoinSet::new();
-    background.spawn(control.run(oauth));
-    supervise(server.into_future(), stop, background, told_to_stop()).await
+    tasks.spawn(server.into_future());
+    supervise(tasks, stop, &connections, told_to_stop).await
 }
 
-/// Runs `server` until `told_to_stop` ends or a task in `background` does, which
-/// none should. Then it uses `stop`, and gives `server` [`DRAIN_LIMIT`] to end.
+/// Waits until `told_to_stop` ends or one of `tasks` does, which none should.
+/// Then it uses `stop`, and gives the connections [`DRAIN_LIMIT`] to end.
 async fn supervise(
-    server: impl Future<Output = io::Result<()>>,
+    mut tasks: JoinSet<io::Result<()>>,
     stop: oneshot::Sender<()>,
-    mut background: JoinSet<()>,
+    connections: &watch::Sender<()>,
     told_to_stop: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
-    let mut server = pin!(server);
     let outcome = tokio::select! {
-        ended = &mut server => return Ok(ended?),
         () = told_to_stop => Ok(()),
-        Some(ended) = background.join_next() => Err(match ended {
-            Ok(()) => anyhow!("a background task ended"),
-            Err(error) => anyhow!("a background task failed: {error}"),
+        Some(ended) = tasks.join_next() => Err(match ended {
+            Ok(Ok(())) => anyhow!("a task of the server ended"),
+            Ok(Err(error)) => anyhow!("a task of the server failed: {error}"),
+            Err(error) => anyhow!("a task of the server failed: {error}"),
         }),
     };
     if let Err(error) = &outcome {
@@ -116,14 +141,13 @@ async fn supervise(
         tracing::error!(%error, "cannot go on; stopping");
     }
     let _ = stop.send(());
-    tokio::select! {
-        ended = server => ended?,
-        () = sleep(DRAIN_LIMIT) => {
-            tracing::warn!("stopping with requests unfinished after {DRAIN_LIMIT:?}");
-        }
+    // Not the end of the accepting task: if it panicked, that came before the
+    // end of its connections.
+    if timeout(DRAIN_LIMIT, connections.closed()).await.is_err() {
+        tracing::warn!("stopping with requests unfinished after {DRAIN_LIMIT:?}");
     }
     // Dropping the control socket's task closes and removes the socket.
-    background.shutdown().await;
+    tasks.shutdown().await;
     outcome
 }
 
@@ -229,34 +253,89 @@ async fn received(kind: SignalKind) {
 
 #[cfg(test)]
 mod tests {
-    use std::future::pending;
+    use std::{
+        cell::RefCell,
+        future::pending,
+        sync::{
+            Once,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    use axum::routing::get;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        sync::Notify,
+        time::sleep,
+    };
 
     use super::*;
 
-    /// A server that takes `drain` to end once told to stop.
-    async fn draining(stopped: oneshot::Receiver<()>, drain: Duration) -> io::Result<()> {
-        stopped.await.unwrap();
-        sleep(drain).await;
-        Ok(())
+    thread_local! {
+        static LOG: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// Supervises a server with one background task; returns the outcome and
-    /// the seconds until it ended.
+    /// Collects what is logged on each thread. A test runs on one of its own,
+    /// with the tasks it spawns.
+    struct ThreadLog;
+
+    impl io::Write for ThreadLog {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            LOG.with_borrow_mut(|log| log.extend_from_slice(bytes));
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Makes [`errors_logged`] work. One subscriber serves the whole process:
+    /// tracing remembers which messages nobody wants, and a subscriber per
+    /// thread can miss some because of it.
+    fn collect_log() {
+        static SUBSCRIBER: Once = Once::new();
+        SUBSCRIBER.call_once(|| {
+            let subscriber = crate::logging::subscriber("", || ThreadLog);
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
+    }
+
+    /// The errors logged on this thread so far.
+    fn errors_logged() -> Vec<String> {
+        let text = LOG.with_borrow(|log| String::from_utf8(log.clone()).unwrap());
+        let errors = text.lines().filter(|line| line.contains("ERROR"));
+        errors.map(str::to_owned).collect()
+    }
+
+    /// Supervises `task` and a connection that takes `drain` to end once told
+    /// to stop; returns the outcome and the seconds until it ended.
     async fn supervised(
         drain: Duration,
         task: impl Future<Output = ()> + Send + 'static,
         told_to_stop: impl Future<Output = ()>,
     ) -> (anyhow::Result<()>, u64) {
+        collect_log();
         let (stop, stopped) = oneshot::channel();
-        let mut background = JoinSet::new();
-        background.spawn(task);
+        let (connections, open) = watch::channel(());
+        tokio::spawn(async move {
+            stopped.await.unwrap();
+            sleep(drain).await;
+            drop(open);
+        });
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async {
+            task.await;
+            Ok(())
+        });
         let started = tokio::time::Instant::now();
-        let outcome = supervise(draining(stopped, drain), stop, background, told_to_stop).await;
+        let outcome = supervise(tasks, stop, &connections, told_to_stop).await;
         (outcome, started.elapsed().as_secs())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_panic_in_the_background_ends_the_server_after_its_requests() {
+    async fn a_panic_in_a_task_ends_the_server_after_its_requests() {
         let two = Duration::from_secs(2);
         let task = async { panic!("expected by the test") };
         let (outcome, seconds) = supervised(two, task, pending()).await;
@@ -266,10 +345,83 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_failure_is_logged_before_the_wait_for_requests() {
+        let task = async { panic!("expected by the test") };
+        let supervising = tokio::spawn(supervised(Duration::from_secs(2), task, pending()));
+        sleep(Duration::from_secs(1)).await;
+        assert!(!supervising.is_finished());
+        let errors = errors_logged();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("panicked"), "{errors:?}");
+        assert!(supervising.await.unwrap().0.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn requests_get_a_limited_time_to_finish() {
         let hour = Duration::from_hours(1);
         let (outcome, seconds) = supervised(hour, pending(), async {}).await;
         assert!(outcome.is_ok());
         assert_eq!(seconds, DRAIN_LIMIT.as_secs());
+    }
+
+    /// Whether the next connection makes the accepting task panic.
+    static ACCEPTING_PANICS: AtomicBool = AtomicBool::new(false);
+
+    /// The peer of a connection, made by the task that accepts it.
+    #[derive(Clone)]
+    struct Fragile;
+
+    impl Connected<IncomingStream<'_, TimedListener>> for Fragile {
+        fn connect_info(_: IncomingStream<'_, TimedListener>) -> Self {
+            assert!(
+                !ACCEPTING_PANICS.load(Ordering::SeqCst),
+                "expected by the test"
+            );
+            Self
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panic_while_accepting_lets_the_requests_in_flight_finish() {
+        const PATIENCE: Duration = Duration::from_secs(10);
+        collect_log();
+        let (arrived, answer) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (arriving, answering) = (Arc::clone(&arrived), Arc::clone(&answer));
+        let slow = async move || {
+            arriving.notify_one();
+            answering.notified().await;
+            "answered"
+        };
+        let app = Router::new().route("/", get(slow));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let running = tokio::spawn(run::<Fragile>(listener, app, JoinSet::new(), pending()));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let request = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        client.write_all(request).await.unwrap();
+        timeout(PATIENCE, arrived.notified()).await.unwrap();
+
+        ACCEPTING_PANICS.store(true, Ordering::SeqCst);
+        let _refused = TcpStream::connect(addr).await.unwrap();
+        timeout(PATIENCE, async {
+            while errors_logged().is_empty() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the panic was not noticed");
+        assert!(!running.is_finished());
+
+        answer.notify_one();
+        // Ends without the client closing it: the connection was told to stop.
+        let mut reply = String::new();
+        let read = client.read_to_string(&mut reply);
+        timeout(PATIENCE, read).await.unwrap().unwrap();
+        assert!(reply.ends_with("answered"), "{reply:?}");
+        // Well before the limit.
+        let outcome = timeout(DRAIN_LIMIT / 2, running).await.unwrap().unwrap();
+        let error = outcome.unwrap_err().to_string();
+        assert!(error.contains("panicked"), "{error}");
     }
 }
