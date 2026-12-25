@@ -169,6 +169,19 @@ def steady(text):
     )
 
 
+def stop(server):
+    """Stops the server started here, by force if it takes too long.
+
+    Always through its own handle: the user's Herdr runs under the same name.
+    """
+    server.terminate()
+    try:
+        server.wait(10)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        server.wait()
+
+
 def main():
     server = subprocess.Popen(
         [HERDR, "server"],
@@ -185,8 +198,7 @@ def main():
         time.sleep(1)
         replies = record()
     finally:
-        server.terminate()
-        server.wait(10)
+        stop(server)
         shutil.rmtree(ROOT, ignore_errors=True)
     # Written only once everything was recorded, so a failure leaves no mix.
     for name, reply in replies.items():
