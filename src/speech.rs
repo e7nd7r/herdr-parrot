@@ -90,10 +90,41 @@ pub(crate) const WORKSPACE_IN_WORKSPACE: &str =
 /// Longest text from outside that is repeated in a sentence, in characters.
 const ECHO_LIMIT: usize = 64;
 
+/// Whether `c` breaks a line, or is invisible and can change how the text around
+/// it looks, such as a right-to-left override. These are Unicode's categories
+/// Cc, Cf, Zl and Zp; the standard library only knows the first.
+fn is_layout(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{600}'..='\u{605}'
+                | '\u{61c}'
+                | '\u{6dd}'
+                | '\u{70f}'
+                | '\u{890}'..='\u{891}'
+                | '\u{8e2}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}'
+        )
+}
+
 /// `text` short enough to say, on one line. Text from outside must not flood a
 /// result, or look like several.
 pub(crate) fn capped(text: &str) -> String {
-    let mut chars = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let mut chars = text.chars().map(|c| if is_layout(c) { ' ' } else { c });
     let mut capped: String = chars.by_ref().take(ECHO_LIMIT).collect();
     if chars.next().is_some() {
         capped.push('…');
@@ -693,6 +724,17 @@ mod tests {
             format!("{}…", "ñ".repeat(64))
         );
         assert_eq!(capped("a\n\u{1b}[31mb"), "a  [31mb");
+        for c in [
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202e}',
+            '\u{200b}',
+            '\u{feff}',
+            '\u{e0041}',
+        ] {
+            assert_eq!(capped(&format!("a{c}b")), "a b", "{c:?}");
+        }
+        assert_eq!(capped("añ 日本-🦜"), "añ 日本-🦜");
     }
 
     #[test]
