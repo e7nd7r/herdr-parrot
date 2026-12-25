@@ -5,6 +5,28 @@ running in Herdr, built with the official Rust SDK ([`rmcp`](https://crates.io/c
 serves MCP over streamable HTTP on loopback, for a tunnel to expose over HTTPS. Clients sign in with
 OAuth, approved by a one-time code from the laptop's terminal.
 
+> **Status: on hold since December 2026.** The [tools](#tools) below work, but the project is not
+> finished. See [Why it is on hold](#why-it-is-on-hold).
+
+## Why it is on hold
+
+A Claude Code Remote Control session on the laptop already does most of what this project set out to
+do ([PRD-001](docs/prds/PRD-001-voice-control-for-herdr-agents.md)). I am checking whether it leaves
+gaps worth developing further.
+
+Findings so far:
+
+| | Remote Control session | herdr-parrot |
+| --- | --- | --- |
+| See, read and prompt agents | Works today | Sees them; reading and prompting not built |
+| Organize workspaces | Runs Herdr's commands | Create, rename and switch; closing not built |
+| Setup | Desktop app open, a folder and an approval | A server and a tunnel, then one sign-in |
+| Access it gives | A shell on the laptop | Only the tools listed below |
+| Answers | Whole screens of text | Short sentences, written to be spoken |
+| Alerts when an agent needs attention | Not tried | Not built |
+
+The [tracker](docs/tracker.md) has the state of each feature.
+
 ## Quick start
 
 The project's commands are [`just`](https://just.systems) recipes (`brew install just`); `just`
