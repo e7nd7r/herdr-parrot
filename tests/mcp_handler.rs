@@ -131,25 +131,30 @@ async fn initialize_reports_identity_and_instructions() {
 }
 
 #[tokio::test]
-async fn only_the_tools_that_change_nothing_are_declared_read_only() {
+async fn clients_see_what_each_tool_may_change() {
     let session = Session::start(Parrot::new(HerdrClient::new("/nonexistent"), GENEROUS)).await;
 
     let tools = session.client.list_all_tools().await.unwrap();
-    let read_only: Vec<_> = tools
+    let hints: Vec<_> = tools
         .iter()
         .map(|tool| {
-            let hint = tool.annotations.as_ref().and_then(|a| a.read_only_hint);
-            (tool.name.as_ref(), hint == Some(true))
+            let hints = tool.annotations.as_ref();
+            (
+                tool.name.as_ref(),
+                hints.and_then(|a| a.read_only_hint),
+                hints.and_then(|a| a.destructive_hint),
+            )
         })
         .collect();
+    // Without a hint, a client has to assume that a tool destroys something.
     assert_eq!(
-        read_only,
+        hints,
         [
-            ("create", false),
-            ("list", true),
-            ("parrot_status", true),
-            ("rename", false),
-            ("switch_to", false),
+            ("create", None, Some(false)),
+            ("list", Some(true), None),
+            ("parrot_status", Some(true), None),
+            ("rename", None, Some(false)),
+            ("switch_to", None, Some(false)),
         ]
     );
 

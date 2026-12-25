@@ -2,7 +2,7 @@
 title: "DES-004: Workspaces by voice — list, create, rename, switch to and close, start and name agents"
 date: 2026-12-23
 status: approved          # draft -> approved -> implemented (then never edited)
-iteration: 6              # bumped on each re-approval before implementation
+iteration: 7              # bumped on each re-approval before implementation
 author: Esteban Dorador
 tags: [design, herdr-parrot, mcp, workspaces, confirmation, agents]
 priority: high
@@ -22,6 +22,7 @@ changelog:
   - 2026-12-23 (v4): Blind review round 3, against the Herdr 0.7.5 source. Closing a workspace's last pane closes the workspace; a workspace's only tab is not closable, so no code is issued; closing a worktree group's main workspace previews and fingerprints every linked workspace; typed fingerprint entries; a digits-only tab label counts as unlabeled; the socket's `agent.start` returns at once, so readiness is polled (cap 10 s, `start_agent` deadline 21 s) and `command_with_timeout` is dropped; `create` gets a 15 s deadline; paths must be absolute after `~`; arguments are typed into the shell quoted, so aliases are a stated limit and control characters are refused; deny list takes single-dash entries and adds `-y` and `--allowedTools`; normalization only for new names; `ratio` is the new pane's share; workspace-id alphabet confirmed; iteration-3 picks moved to Decisions
   - 2026-12-23 (v5): Blind review round 4, final. A worktree group is every workspace sharing the main checkout's `repo_key`, linked or not; a last-pane close is sent as `workspace.close` only for a group's main workspace; `agent.start` gets `timeout_ms: 60000` while Parrot still polls for 10 s; a refused `agent.start` is a partial outcome; a failed poll call is skipped; missing `launch_pending`/`interactive_ready` mean false; control characters per `char::is_control`; `serve` refuses deny entries with `=` or a bare `-`/`--`; the second close repeats the only-tab check; iteration-4 picks moved to Decisions
   - 2026-12-24 (v6): Approved. Owner decisions on the review of T2. Folders are confined to `workspace_roots` minus `workspace_denied`, canonicalized, and the default folder is checked like a given one; `max_panes` caps `create`; `percent` (integer, the new pane's share) replaces `ratio`; inputs that belong to another kind, and unknown kinds or directions, are refused in words, never as protocol errors; checks that need no Herdr call run first and the disk is checked last; failure sentences name their cause; every sentence lives in `speech`; unlabeled panes are said by what runs in them; echoed references are capped; tools implement a `Tool` trait with a `deadline()`, and a partial `create` is logged as its own outcome; one test file per tool, with fixtures recorded by a recipe; an item never clashes with its own name; the clause on taken labels in a new workspace is dropped
+  - 2026-12-24 (v7): Owner decision: `create`, `rename` and `switch_to` declare `destructive_hint = false`
 ---
 
 # DES-004: Workspaces by voice — list, create, rename, switch to and close, start and name agents
@@ -447,6 +448,9 @@ field next to it (`kind` with `target`, `in_kind` with `in`).
 | `name_agent` | `workspace`, `pane`, `name` | yes | "Named the agent in pane runner front-end." |
 
 `list` is annotated `read_only_hint = true`; `close` `destructive_hint = true`.
+`create`, `rename` and `switch_to` are annotated `destructive_hint = false`:
+none of them removes anything. Without the hint a client has to assume that a
+tool may be destructive, and `close` would not stand out.
 
 Inputs that depend on `kind` are optional in the schema and checked by
 Parrot, which refuses a missing one in words (Results). An input that does

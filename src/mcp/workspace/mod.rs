@@ -38,7 +38,8 @@ impl Parrot {
     /// Creates a workspace, tab or pane.
     #[tool(
         description = "Create a workspace, tab or pane with a name the user agreed to. It does \
-                       not come to the front; use switch_to for that"
+                       not come to the front; use switch_to for that",
+        annotations(destructive_hint = false)
     )]
     async fn create(&self, Parameters(input): Parameters<CreateInput>) -> CallToolResult {
         let policy = Arc::clone(&self.policy);
@@ -48,14 +49,18 @@ impl Parrot {
     /// Renames a workspace, tab or pane.
     #[tool(
         description = "Rename a workspace, tab or pane to a name the user agreed to. It does not \
-                       name agents"
+                       name agents",
+        annotations(destructive_hint = false)
     )]
     async fn rename(&self, Parameters(input): Parameters<RenameInput>) -> CallToolResult {
         self.tools.run(input).await
     }
 
     /// Brings a workspace, tab, pane or agent to the front.
-    #[tool(description = "Bring a workspace, tab, pane or agent to the front in Herdr")]
+    #[tool(
+        description = "Bring a workspace, tab, pane or agent to the front in Herdr",
+        annotations(destructive_hint = false)
+    )]
     async fn switch_to(&self, Parameters(input): Parameters<SwitchToInput>) -> CallToolResult {
         self.tools.run(input).await
     }
