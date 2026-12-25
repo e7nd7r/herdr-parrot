@@ -30,7 +30,6 @@ use crate::{
     config::{ConfigDir, ConfigError, Settings},
     control::ControlSocket,
     herdr::HerdrClient,
-    mcp::CREATE_MIN_DEADLINE,
     oauth::{
         OAuth, Outcome,
         access::ServerIdentity,
@@ -68,14 +67,6 @@ pub async fn serve(config: ConfigDir) -> anyhow::Result<()> {
     let clients = ClientDocuments::new(settings.oauth_client_hosts.clone())?;
     let control = ControlSocket::bind(folder)?;
     let oauth = OAuth::new(store, identity, clients);
-
-    if settings.tool_deadline_secs < CREATE_MIN_DEADLINE.as_secs() {
-        tracing::warn!(
-            "tool_deadline_secs is {}, but create gets {CREATE_MIN_DEADLINE:?}: with less it could \
-             lose track of what it made",
-            settings.tool_deadline_secs
-        );
-    }
 
     let max_reply_bytes = u64::from(settings.herdr_max_reply_mb) * 1024 * 1024;
     let herdr = HerdrClient::from_env().with_max_reply_bytes(max_reply_bytes);

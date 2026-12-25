@@ -22,7 +22,7 @@ use crate::{
 /// Least time `create` gets. It is longer than the four Herdr calls of a new
 /// workspace can take together: running out of time after the first command
 /// would lose what was made.
-pub(crate) const MIN_DEADLINE: Duration = Duration::from_secs(15);
+const MIN_DEADLINE: Duration = Duration::from_secs(15);
 
 pub(super) struct Create {
     pub(super) input: CreateInput,
