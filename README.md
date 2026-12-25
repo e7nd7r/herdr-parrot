@@ -5,19 +5,16 @@ running in Herdr, built with the official Rust SDK ([`rmcp`](https://crates.io/c
 serves MCP over streamable HTTP on loopback, for a tunnel to expose over HTTPS. Clients sign in with
 OAuth, approved by a one-time code from the laptop's terminal.
 
-> **Status: on hold since December 2026.** What is listed under [Tools](#tools) works, but the
-> project is not finished. [Why it is on hold](#why-it-is-on-hold) explains the decision.
+> **Status: on hold since December 2026.** The [tools](#tools) below work, but the project is not
+> finished. See [Why it is on hold](#why-it-is-on-hold).
 
 ## Why it is on hold
 
-The goal was to follow and steer several coding agents by voice, from a phone or a laptop
-([PRD-001](docs/prds/PRD-001-voice-control-for-herdr-agents.md)). The server, the sign-in and the
-tools that organize workspaces came first. Reading an agent's messages and sending it prompts were
-still to be built.
+A Claude Code Remote Control session on the laptop already does most of what this project set out to
+do ([PRD-001](docs/prds/PRD-001-voice-control-for-herdr-agents.md)). I am checking whether it leaves
+gaps worth developing further.
 
-Then a Claude Code Remote Control session on the same laptop turned out to do most of that already.
-In a first trial it ran Herdr's own commands to list the agents, read a pane, send an agent a prompt
-and open a tab, with no server to maintain.
+Findings so far:
 
 | | Remote Control session | herdr-parrot |
 | --- | --- | --- |
@@ -28,21 +25,7 @@ and open a tab, with no server to maintain.
 | Answers | Whole screens of text | Short sentences, written to be spoken |
 | Alerts when an agent needs attention | Not tried | Not built |
 
-What is left for herdr-parrot is narrower access, shorter answers and possibly alerts. That is not
-enough today to justify maintaining a separate project. Using the session day to day will show which
-gaps matter, and the project can continue from there.
-
-### What I learned
-
-- **Check what the platform already offers before building.** The PRD did not compare the idea with
-  existing options. That comparison is now part of how I review a PRD.
-- **Build the riskiest and most useful part first.** Talking to an agent was the core of the idea,
-  and it was scheduled after organizing workspaces.
-- **Blind reviews pay off.** Reviewers who had not seen earlier comments found real problems, such
-  as parallel calls passing the pane limit and repeating names.
-
-The [tracker](docs/tracker.md) has the state of each feature, and [docs](docs) has the designs and
-the decision records.
+The [tracker](docs/tracker.md) has the state of each feature.
 
 ## Quick start
 
