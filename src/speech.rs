@@ -547,8 +547,8 @@ pub(crate) fn itself(name: &str) -> String {
 /// What could not be named after something was made, by cause.
 #[derive(Debug, Default)]
 pub(crate) struct Unnamed {
-    /// Herdr said no.
-    pub(crate) refused: Vec<String>,
+    /// Herdr said no, or could not be asked.
+    pub(crate) failed: Vec<String>,
     /// Herdr was gone, so nothing was asked.
     pub(crate) unreachable: Vec<String>,
     /// Asked, but the answer never came or made no sense.
@@ -558,7 +558,7 @@ pub(crate) struct Unnamed {
 impl Unnamed {
     /// Whether everything got its name.
     pub(crate) fn is_empty(&self) -> bool {
-        self.refused.is_empty() && self.unreachable.is_empty() && self.unconfirmed.is_empty()
+        self.failed.is_empty() && self.unreachable.is_empty() && self.unconfirmed.is_empty()
     }
 }
 
@@ -567,13 +567,13 @@ impl Unnamed {
 pub(crate) fn made_but_unnamed(made: &str, unnamed: &Unnamed) -> String {
     let mut sentence = format!("I made {made}");
     // Writing to a string cannot fail.
-    if !unnamed.refused.is_empty() {
-        let what = unnamed.refused.join(" or ");
+    if !unnamed.failed.is_empty() {
+        let what = unnamed.failed.join(" or ");
         let _ = write!(sentence, ", but couldn't name {what}");
     }
     if !unnamed.unreachable.is_empty() {
         let what = unnamed.unreachable.join(" or ");
-        let link = if unnamed.refused.is_empty() {
+        let link = if unnamed.failed.is_empty() {
             "but"
         } else {
             "and"
@@ -792,7 +792,7 @@ mod tests {
     fn what_could_not_be_named_is_said_with_its_cause() {
         let what = |items: &[&str]| items.iter().map(|&i| i.to_owned()).collect::<Vec<_>>();
         let unnamed = Unnamed {
-            refused: what(&["a"]),
+            failed: what(&["a"]),
             unreachable: what(&["b"]),
             unconfirmed: what(&["c", "d"]),
         };

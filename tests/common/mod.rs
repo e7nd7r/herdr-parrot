@@ -218,7 +218,8 @@ impl Stub {
         self.parrot_through(HerdrClient::new(self.herdr.socket()))
     }
 
-    fn parrot_through(&self, client: HerdrClient) -> Parrot {
+    /// As [`parrot`](Self::parrot), with a client of the test's own.
+    pub fn parrot_through(&self, client: HerdrClient) -> Parrot {
         let usual = Duration::from_secs(Settings::default().tool_deadline_secs);
         Parrot::with_policy(client, usual, self.policy.clone())
     }

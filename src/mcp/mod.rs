@@ -16,6 +16,7 @@ use rmcp::{
 
 use crate::herdr::HerdrClient;
 
+use tool::FailedCommand;
 pub use tool::{Done, Tool, ToolError, ToolHerdr, ToolRunner};
 pub use workspace::WorkspacePolicy;
 pub(crate) use workspace::{CREATE_MIN_DEADLINE, expand_home};

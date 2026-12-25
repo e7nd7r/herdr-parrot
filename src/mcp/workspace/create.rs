@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     herdr::{HerdrError, Pane, Snapshot, Workspace},
-    mcp::{Done, Tool, ToolError, ToolHerdr, resolve},
+    mcp::{Done, FailedCommand, Tool, ToolError, ToolHerdr, resolve},
     speech::{self, Made, Unnamed},
 };
 
@@ -245,7 +245,12 @@ impl Naming {
         new: &impl Names,
         what: &str,
     ) {
-        let Err(error) = herdr.command::<_, IgnoredAny>(method, params).await else {
+        let reply = herdr.command_or_failure::<_, IgnoredAny>(method, params);
+        let Err(FailedCommand {
+            error,
+            may_have_worked,
+        }) = reply.await
+        else {
             return;
         };
         let label = new.name();
@@ -254,13 +259,14 @@ impl Naming {
             id,
             label,
             what,
+            may_have_worked,
             %error,
             "naming something just created failed; it was kept"
         );
         let cause = match error {
             HerdrError::NotRunning => &mut self.0.unreachable,
-            error if error.is_definite() => &mut self.0.refused,
-            _ => &mut self.0.unconfirmed,
+            _ if may_have_worked => &mut self.0.unconfirmed,
+            _ => &mut self.0.failed,
         };
         cause.push(what.to_owned());
     }

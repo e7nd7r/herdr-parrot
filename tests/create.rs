@@ -848,6 +848,37 @@ async fn a_herdr_that_stops_after_making_something_is_said_to_be_the_cause() {
 }
 
 #[tokio::test]
+async fn a_name_that_was_never_sent_is_not_said_to_be_sent() {
+    let folder = support::TempDir::new().unwrap();
+    let link = folder.path().join("h.sock");
+    let locked = link.clone();
+    let stub = Stub::watched(move |method| {
+        if method == "workspace.create" {
+            // The next connection fails, and not for want of a server.
+            let nobody = fs::Permissions::from_mode(0o000);
+            fs::set_permissions(&locked, nobody).unwrap();
+        }
+    });
+    symlink(stub.herdr.socket(), &link).unwrap();
+    let arguments = new_workspace(&stub, json!({}));
+    let parrot = stub.parrot_through(HerdrClient::new(link));
+    let log = log_while(async {
+        let result = call(parrot, "create", arguments).await;
+        assert_says(
+            &result,
+            "I made workspace blog, but couldn't name its first tab or its first pane.",
+            false,
+        );
+    })
+    .await;
+    for method in ["tab.rename", "pane.rename"] {
+        let method = format!("method=\"{method}\"");
+        let cause = "I/O error talking to Herdr: Permission denied";
+        assert_logged(&log, &["WARN", &method, "may_have_worked=false", cause]);
+    }
+}
+
+#[tokio::test]
 async fn an_item_that_was_not_made_is_never_named() {
     for (kind, method) in [
         ("workspace", "workspace.create"),
@@ -906,6 +937,14 @@ impl io::Write for ThreadLog {
 
 /// The lines logged by one `create`.
 async fn log_of(stub: &Stub, arguments: Value) -> Vec<String> {
+    log_while(async {
+        stub.call("create", arguments).await;
+    })
+    .await
+}
+
+/// The lines logged by `work`.
+async fn log_while(work: impl Future<Output = ()>) -> Vec<String> {
     // One subscriber for the whole process: tracing remembers which messages
     // nobody wants, and a subscriber per thread can miss some because of it.
     static SUBSCRIBER: Once = Once::new();
@@ -916,7 +955,7 @@ async fn log_of(stub: &Stub, arguments: Value) -> Vec<String> {
             .init();
     });
     LOG.take();
-    stub.call("create", arguments).await;
+    work.await;
     let text = String::from_utf8(LOG.take()).unwrap();
     text.lines().map(str::to_owned).collect()
 }

@@ -215,9 +215,37 @@ impl ToolHerdr {
         method: &str,
         params: P,
     ) -> Result<R, HerdrError> {
-        let mark = || self.command_started.store(true, Ordering::Relaxed);
-        self.client.request(method, params, mark).await
+        let sent = self.command_or_failure(method, params).await;
+        sent.map_err(|failed| failed.error)
     }
+
+    /// As [`command`](Self::command), for a tool that goes on after a failure
+    /// and has to say what became of this one command.
+    pub(super) async fn command_or_failure<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: P,
+    ) -> Result<R, FailedCommand> {
+        let started = AtomicBool::new(false);
+        let mark = || {
+            started.store(true, Ordering::Relaxed);
+            self.command_started.store(true, Ordering::Relaxed);
+        };
+        let reply = self.client.request(method, params, mark).await;
+        reply.map_err(|error| FailedCommand {
+            may_have_worked: started.load(Ordering::Relaxed) && !error.is_definite(),
+            error,
+        })
+    }
+}
+
+/// A command that failed.
+#[derive(Debug)]
+pub(super) struct FailedCommand {
+    pub(super) error: HerdrError,
+    /// Whether Herdr may have carried it out all the same. Never when the
+    /// connection failed before anything was written.
+    pub(super) may_have_worked: bool,
 }
 
 impl ToolRunner {
